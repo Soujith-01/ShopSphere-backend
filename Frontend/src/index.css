@@ -1,0 +1,179 @@
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:ital,wght@0,300;0,400;0,500;0,600;0,700;0,800;1,400;1,600&display=swap');
+
+:root {
+  /* Paperpillar Figma Color Tokens */
+  --bg: #ffffff;
+  --bg-subtle: #f7f7f7;
+  --surface: #ffffff;
+  --surface-alt: #f4f4f4;
+  --surface-hover: #ebebeb;
+  
+  --text: #1d1d1d;
+  --text-h: #111111;
+  --muted: #717171;
+  --muted-light: #8e8e93;
+  --border: #e8e8e8;
+  --border-subtle: #f0f0f0;
+  
+  /* Brand & Accent Tokens */
+  --accent: #111111;
+  --accent-dark: #000000;
+  --accent-soft: #f4f4f4;
+  --accent-blue: #233c6b;
+  --accent-hero-green: #6a7b6b;
+  --accent-hero-amber: #b8936d;
+  --accent-banner: #4a463e;
+  
+  --danger: #f15353;
+  --danger-bg: #fef2f2;
+  --success: #16a34a;
+  --success-bg: #f0fdf4;
+  
+  /* Shapes & Radii matching Figma */
+  --radius-sm: 8px;
+  --radius-md: 14px;
+  --radius-card: 20px;
+  --radius-hero: 24px;
+  --radius-pill: 9999px;
+  --radius: 16px;
+  
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.04);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.06);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.09);
+  --shadow: 0 10px 30px -10px rgba(0, 0, 0, 0.08);
+
+  font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--bg);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  margin: 0;
+  min-height: 100svh;
+  color: var(--text);
+  background: var(--bg);
+  font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
+}
+
+#root {
+  min-height: 100svh;
+}
+
+button {
+  font: inherit;
+  cursor: pointer;
+  border: none;
+  background: none;
+}
+
+input, select, textarea {
+  font: inherit;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+img {
+  max-width: 100%;
+  display: block;
+}
+
+/* ==============================================================================
+   Universal Brand Logo Styling
+   ============================================================================== */
+.brand-logo-img {
+  height: 32px;
+  width: auto;
+  max-width: 58px;
+  object-fit: contain;
+  vertical-align: middle;
+  display: inline-block;
+  flex-shrink: 0;
+  transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.figma-logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 0;
+}
+
+.figma-logo:hover .brand-logo-img {
+  transform: scale(1.06);
+}
+
+.figma-footer-logo-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+  cursor: pointer;
+  background: none;
+  border: none;
+  padding: 0;
+}
+
+.figma-footer-logo-wrap .figma-footer-logo {
+  margin-bottom: 0;
+}
+
+.figma-footer-logo-wrap .figma-footer-logo-img {
+  height: 38px;
+  max-width: 68px;
+  filter: brightness(1.05);
+}
+
+.sidebar-brand {
+  cursor: pointer;
+}
+
+.sidebar-brand .sidebar-logo-img {
+  height: 28px;
+  max-width: 50px;
+}
+
+.glass-brand-icon-box {
+  background: transparent !important;
+  box-shadow: none !important;
+  overflow: hidden;
+}
+
+.glass-brand-icon-box .glass-brand-logo-img {
+  height: 38px;
+  max-width: 65px;
+}
+
+.glass-mobile-brand-wrap {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.glass-mobile-brand-wrap .mobile-brand-logo-img {
+  height: 24px;
+  max-width: 44px;
+}
+
+@media (max-width: 1024px) {
+  .glass-mobile-brand-wrap {
+    display: inline-flex;
+  }
+}

@@ -3,3 +3,11 @@
 http
 API_TEST_ROUTES
 *.json
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Dependencies
+node_modules/
