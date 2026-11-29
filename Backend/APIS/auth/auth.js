@@ -3,6 +3,9 @@ import { body } from "express-validator";
 import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import multer from "multer";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
 import User from "../../models/User.js";
 import Seller from "../../models/Seller.js";
 import Notification from "../../models/Notification.js";
@@ -14,6 +17,66 @@ import {
 } from "../../utils/tokenUtils.js";
 import { protect } from "../../middlewares/authMiddleware.js";
 import { validate } from "../../middlewares/validateMiddleware.js";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const CREDENTIALS_PATH =
+  process.env.GOOGLE_CREDENTIALS_PATH ||
+  path.join(__dirname, "../../credentials/google-credentials.json");
+
+function getGoogleOAuthConfig() {
+  let clientId = process.env.GOOGLE_CLIENT_ID;
+  let clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+
+  if (!clientId || !clientSecret) {
+    if (process.env.GOOGLE_CREDENTIALS_JSON) {
+      try {
+        const parsed = typeof process.env.GOOGLE_CREDENTIALS_JSON === "string"
+          ? JSON.parse(process.env.GOOGLE_CREDENTIALS_JSON)
+          : process.env.GOOGLE_CREDENTIALS_JSON;
+        const web = parsed.web || parsed.installed || parsed;
+        clientId = clientId || web.client_id;
+        clientSecret = clientSecret || web.client_secret;
+      } catch (e) {
+        console.error("Failed to parse GOOGLE_CREDENTIALS_JSON:", e.message);
+      }
+    }
+    if ((!clientId || !clientSecret) && fs.existsSync(CREDENTIALS_PATH)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(CREDENTIALS_PATH, "utf8"));
+        const web = parsed.web || parsed.installed || parsed;
+        clientId = clientId || web.client_id;
+        clientSecret = clientSecret || web.client_secret;
+      } catch (e) {
+        console.error("Failed to read google-credentials.json:", e.message);
+      }
+    }
+  }
+  return { clientId, clientSecret };
+}
+
+function resolveAuthRedirectUri(req) {
+  if (process.env.GOOGLE_AUTH_REDIRECT_URI) {
+    return process.env.GOOGLE_AUTH_REDIRECT_URI;
+  }
+  const proto = req.headers["x-forwarded-proto"] || req.protocol || "http";
+  const host = req.headers["x-forwarded-host"] || req.get("host");
+  return `${proto}://${host}/api/auth/google/callback`;
+}
+
+function resolveClientUrl(req) {
+  if (process.env.CLIENT_URL) {
+    return process.env.CLIENT_URL.split(",")[0].trim();
+  }
+  const referer = req.headers.referer;
+  if (referer) {
+    try {
+      const url = new URL(referer);
+      return `${url.protocol}//${url.host}`;
+    } catch (e) {}
+  }
+  return "http://localhost:5173";
+}
 
 const router = Router();
 
@@ -356,36 +419,126 @@ router.post("/refresh", async (req, res) => {
     });
 });
 
-// Google OAuth login or register
-router.post("/google", async (req, res) => {
-    const { credential } = req.body;
+// ─── Google OAuth Endpoints ───────────────────────────────────────────────
 
-    // Verify Google token
+// 1. Start Google OAuth flow (Browser Redirect)
+router.get("/google", async (req, res) => {
+  try {
     const { OAuth2Client } = await import("google-auth-library");
-    const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+    const { clientId, clientSecret } = getGoogleOAuthConfig();
 
-    const ticket = await client.verifyIdToken({
-      idToken: credential,
-      audience: process.env.GOOGLE_CLIENT_ID,
+    if (!clientId) {
+      return res.status(500).json({
+        success: false,
+        message: "Google OAuth is not configured on server (missing GOOGLE_CLIENT_ID)",
+      });
+    }
+
+    const redirectUri = resolveAuthRedirectUri(req);
+    const client = new OAuth2Client(clientId, clientSecret, redirectUri);
+
+    const clientUrl = req.query.clientUrl || resolveClientUrl(req);
+    const state = Buffer.from(JSON.stringify({ clientUrl })).toString("base64url");
+
+    const authUrl = client.generateAuthUrl({
+      access_type: "offline",
+      scope: [
+        "openid",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/userinfo.profile",
+      ],
+      prompt: "select_account",
+      state,
     });
 
-    const { sub: googleId, email, name, picture } = ticket.getPayload();
+    res.redirect(authUrl);
+  } catch (error) {
+    console.error("Google Auth Start Error:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to initiate Google authentication",
+      error: error.message,
+    });
+  }
+});
 
-    let user = await User.findOne({ $or: [{ googleId }, { email }] });
+// 2. Google OAuth Callback (Receives auth code from Google)
+router.get("/google/callback", async (req, res) => {
+  const { code, error, state } = req.query;
+
+  let clientUrl = resolveClientUrl(req);
+  if (state) {
+    try {
+      const decoded = JSON.parse(Buffer.from(state, "base64url").toString("utf8"));
+      if (decoded.clientUrl) clientUrl = decoded.clientUrl;
+    } catch (e) {
+      try {
+        const decoded = JSON.parse(Buffer.from(state, "base64").toString("utf8"));
+        if (decoded.clientUrl) clientUrl = decoded.clientUrl;
+      } catch (err) {}
+    }
+  }
+
+  if (error) {
+    console.error("Google Auth Error:", error);
+    return res.redirect(`${clientUrl}/login?error=${encodeURIComponent("Google authorization was cancelled or denied")}`);
+  }
+
+  if (!code) {
+    return res.redirect(`${clientUrl}/login?error=${encodeURIComponent("Authorization code missing from Google callback")}`);
+  }
+
+  try {
+    const { OAuth2Client } = await import("google-auth-library");
+    const { clientId, clientSecret } = getGoogleOAuthConfig();
+    const redirectUri = resolveAuthRedirectUri(req);
+    const client = new OAuth2Client(clientId, clientSecret, redirectUri);
+
+    const { tokens } = await client.getToken(code);
+    client.setCredentials(tokens);
+
+    let googleId, email, name, picture;
+
+    if (tokens.id_token) {
+      const ticket = await client.verifyIdToken({
+        idToken: tokens.id_token,
+        audience: clientId,
+      });
+      const payload = ticket.getPayload();
+      googleId = payload.sub;
+      email = payload.email;
+      name = payload.name;
+      picture = payload.picture;
+    } else {
+      const userinfoRes = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
+        headers: { Authorization: `Bearer ${tokens.access_token}` },
+      });
+      const info = await userinfoRes.json();
+      googleId = info.sub;
+      email = info.email;
+      name = info.name;
+      picture = info.picture;
+    }
+
+    if (!email) {
+      return res.redirect(`${clientUrl}/login?error=${encodeURIComponent("Could not retrieve email from Google")}`);
+    }
+
+    let user = await User.findOne({ $or: [{ googleId }, { email: email.toLowerCase().trim() }] });
 
     if (user) {
       if (!user.isActive) {
-        return res.status(403).json({ success: false, message: "Account deactivated" });
+        return res.redirect(`${clientUrl}/login?error=${encodeURIComponent("Account is deactivated. Please contact support.")}`);
       }
       user.googleId = googleId;
-      if (picture && !user.avatar.url) {
+      if (picture && (!user.avatar || !user.avatar.url)) {
         user.avatar = { url: picture, publicId: "" };
       }
       await user.save({ validateModifiedOnly: true });
     } else {
       user = await User.create({
-        name,
-        email,
+        name: name || email.split("@")[0],
+        email: email.toLowerCase().trim(),
         googleId,
         avatar: { url: picture || "", publicId: "" },
         isEmailVerified: true,
@@ -401,12 +554,89 @@ router.post("/google", async (req, res) => {
 
     setTokenCookies(res, accessToken, refreshToken);
 
-    res.json({
+    const safeUser = {
+      _id: user._id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      avatar: user.avatar,
+    };
+
+    const userParam = encodeURIComponent(JSON.stringify(safeUser));
+    return res.redirect(`${clientUrl}/auth/callback?token=${accessToken}&user=${userParam}`);
+  } catch (err) {
+    console.error("Google Auth Callback Error:", err);
+    return res.redirect(`${clientUrl}/login?error=${encodeURIComponent(err.message || "Google authentication failed")}`);
+  }
+});
+
+// 3. Google OAuth login or register with ID token / credential from frontend GIS
+router.post("/google", async (req, res) => {
+  try {
+    const { credential } = req.body;
+    if (!credential) {
+      return res.status(400).json({ success: false, message: "Google credential is required" });
+    }
+
+    const { OAuth2Client } = await import("google-auth-library");
+    const { clientId } = getGoogleOAuthConfig();
+
+    const client = new OAuth2Client(clientId);
+    const ticket = await client.verifyIdToken({
+      idToken: credential,
+      audience: clientId,
+    });
+
+    const { sub: googleId, email, name, picture } = ticket.getPayload();
+
+    if (!email) {
+      return res.status(400).json({ success: false, message: "Could not retrieve email from Google account" });
+    }
+
+    let user = await User.findOne({ $or: [{ googleId }, { email: email.toLowerCase().trim() }] });
+
+    if (user) {
+      if (!user.isActive) {
+        return res.status(403).json({ success: false, message: "Account deactivated" });
+      }
+      user.googleId = googleId;
+      if (picture && (!user.avatar || !user.avatar.url)) {
+        user.avatar = { url: picture, publicId: "" };
+      }
+      await user.save({ validateModifiedOnly: true });
+    } else {
+      user = await User.create({
+        name: name || email.split("@")[0],
+        email: email.toLowerCase().trim(),
+        googleId,
+        avatar: { url: picture || "", publicId: "" },
+        isEmailVerified: true,
+        role: "customer",
+      });
+    }
+
+    const accessToken = generateAccessToken(user._id);
+    const refreshToken = generateRefreshToken(user._id);
+
+    user.refreshToken = refreshToken;
+    await user.save({ validateModifiedOnly: true });
+
+    setTokenCookies(res, accessToken, refreshToken);
+
+    return res.json({
       success: true,
       message: "Google auth successful",
       data: { user, accessToken },
     });
+  } catch (err) {
+    console.error("Google verify token error:", err);
+    return res.status(400).json({
+      success: false,
+      message: err.message || "Invalid Google token",
+    });
+  }
 });
+
 
 // Forgot password — generates a reset token (in production, sends email)
 router.post(
