@@ -6,6 +6,7 @@
  * below is shared by the manual "import from sheet" endpoint and by the
  * background scheduler, so both paths behave identically.
  */
+import { createHash } from "node:crypto";
 import mongoose from "mongoose";
 import Store from "../models/Store.js";
 import Seller from "../models/Seller.js";
@@ -16,11 +17,14 @@ import { generateSlug } from "../utils/helpers.js";
 import { generateProductDescription } from "./ai/description.js";
 import {
   getProductsFromSheet,
+  getSheetsRetryCount,
+  resetSheetsRetryCount,
   updateProductIdInSheet,
-  updateSellerIdInSheet,
+  updateSellerIdsInSheet,
   updateProductDescriptionInSheet,
   updateProductInSheet,
 } from "./googleSheetsServices.js";
+import { PRODUCT_HEADERS } from "./sheetTabs.js";
 import { readSheetNumber, resolveFieldConflicts } from "./sheetConflicts.js";
 import { discardImages, publicIdsOf } from "./cloudinaryService.js";
 import { syncInventoryToSheet } from "./sheetInventory.js";
@@ -28,6 +32,19 @@ import { syncInventoryToSheet } from "./sheetInventory.js";
 const VALID_STATUSES = ["draft", "pending", "active", "inactive", "rejected"];
 
 const DEFAULT_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+
+// One cycle at a time. A slow store must never overlap the next timer tick (or
+// a cron call), because two importers on the same sheet create duplicates.
+let running = false;
+
+// What the last cycle did — read by GET /api/admin/sheets/health.
+let lastCycle = {
+  startedAt: null,
+  finishedAt: null,
+  summary: null,
+  error: null,
+  source: null,
+};
 
 // A variant's `options` is a Mongoose Map on documents but a plain object after
 // `.lean()` — Object.fromEntries() only accepts a Map/iterable, so normalise it.
@@ -40,6 +57,56 @@ const optionsToObject = (options) => {
 const parseBool = (value) =>
   value === "true" || value === "TRUE" || value === "1";
 
+// The columns a purchase never moves. They are what "the seller edited the
+// sheet" means, and their hash decides whether a row may overwrite the app.
+// `variants` is excluded on purpose: it carries per-variant stock/price, which
+// have their own Phase 8 conflict rule.
+const HASHED_COLUMNS = [
+  "productName",
+  "description",
+  "category",
+  "tags",
+  "imageUrls",
+  "discountType",
+  "discountValue",
+  "weight",
+  "shippingCost",
+  "freeShipping",
+  "hasVariants",
+  "status",
+];
+
+// Sheets hands numbers back as numbers and typed cells as strings, so the hash
+// normalises both sides before comparing them.
+const canonicalCell = (value) => {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "";
+  return String(value).trim();
+};
+
+/**
+ * Stable hash of a sheet row's non-stock/price columns.
+ *
+ * Accepts a header-keyed row (what the importer reads) or a raw values array in
+ * PRODUCT_HEADERS order (what was just written to the sheet), so the same hash
+ * compares "what the sheet says" with "what the app wrote".
+ *
+ * @param {object|Array} row
+ * @returns {string} sha1 hex digest
+ */
+export function hashSheetRow(row) {
+  const source = Array.isArray(row)
+    ? Object.fromEntries(PRODUCT_HEADERS.map((header, index) => [header, row[index]]))
+    : row || {};
+
+  const payload = HASHED_COLUMNS.map(
+    (column) => `${column}=${canonicalCell(source[column])}`
+  ).join("\u0001");
+
+  return createHash("sha1").update(payload).digest("hex");
+}
+
 /**
  * Record the stock/price the sheet has just been reconciled to, so the importer
  * can tell a deliberate seller edit apart from a row MongoDB has moved past
@@ -51,7 +118,7 @@ const parseBool = (value) =>
  * @param {object} product Product doc or lean object ({ _id, stock, price })
  * @param {object[]|null} variants the lean variants already loaded by the caller
  */
-export async function rememberSheetBaseline(product, variants = null) {
+export async function rememberSheetBaseline(product, variants = null, rowHash = null) {
   const rows =
     variants || (await Variant.find({ product: product._id }).select("stock price").lean());
 
@@ -60,18 +127,18 @@ export async function rememberSheetBaseline(product, variants = null) {
     variantBaselines[String(variant._id)] = { stock: variant.stock, price: variant.price };
   }
 
-  await Product.updateOne(
-    { _id: product._id },
-    {
-      $set: {
-        "sheetSync.stock": product.stock,
-        "sheetSync.price": product.price,
-        "sheetSync.variants": variantBaselines,
-        "sheetSync.syncedAt": new Date(),
-      },
-    },
-    { timestamps: false }
-  );
+  const set = {
+    "sheetSync.stock": product.stock,
+    "sheetSync.price": product.price,
+    "sheetSync.variants": variantBaselines,
+    "sheetSync.syncedAt": new Date(),
+  };
+
+  // The row hash is what lets the next import tell "the seller edited this row"
+  // apart from "our own mirror write finally landed".
+  if (rowHash) set["sheetSync.rowHash"] = rowHash;
+
+  await Product.updateOne({ _id: product._id }, { $set: set }, { timestamps: false });
 }
 
 /**
@@ -84,7 +151,7 @@ export async function rememberSheetBaseline(product, variants = null) {
  *
  * @returns {Promise<string|null>} the spreadsheet id it wrote to, or null.
  */
-export async function syncProductToSheet(productOrId) {
+export async function syncProductToSheet(productOrId, knownRow = null) {
   try {
     const product = mongoose.isValidObjectId(productOrId)
       ? await Product.findById(productOrId).populate("category", "name")
@@ -101,7 +168,7 @@ export async function syncProductToSheet(productOrId) {
 
     const variants = await Variant.find({ product: product._id }).lean();
 
-    await updateProductInSheet(
+    const written = await updateProductInSheet(
       {
         ...product.toObject(),
         variants: variants.map((variant) => ({
@@ -117,12 +184,14 @@ export async function syncProductToSheet(productOrId) {
           isActive: variant.isActive,
         })),
       },
-      spreadsheetId
+      spreadsheetId,
+      knownRow
     );
 
     // The sheet now shows these numbers — remember them as the reconciliation
     // baseline so the next import doesn't mistake this write for a seller edit.
-    await rememberSheetBaseline(product, variants);
+    // The row hash marks the exact row we just wrote as "already synced".
+    await rememberSheetBaseline(product, variants, hashSheetRow(written?.values));
 
     console.log(`✅ [SheetSync] Stock synced for product ${product._id}`);
 
@@ -198,18 +267,30 @@ export async function resolveCategoryId(raw) {
 async function applySheetEdits(product, row) {
   const changes = {};
 
-  // Name (and slug, matching the rename behaviour of the product routes)
-  const name = String(row.productName ?? "").trim();
-  if (name && name !== product.name) {
-    let slug = generateSlug(name);
-    const taken = await Product.findOne({ slug, _id: { $ne: product._id } }).select("_id").lean();
-    if (taken) slug = `${slug}-${Date.now().toString(36)}`;
-    changes.name = name;
-    changes.slug = slug;
-  }
+  // Everything a purchase cannot move lives in this hash. When it still matches
+  // the row we last synced, the seller did not touch the sheet — so the sheet
+  // must not overwrite a newer app edit whose own sheet push failed (that was
+  // the "my edit keeps reverting" bug).
+  const rowHash = hashSheetRow(row);
+  const storedHash = product.sheetSync?.rowHash || "";
+  const sheetColumnsChanged = !storedHash || storedHash !== rowHash;
 
-  const description = String(row.description ?? "");
-  if (description !== (product.description || "")) changes.description = description;
+  const name = String(row.productName ?? "").trim();
+  let droppedImageIds = [];
+
+  if (sheetColumnsChanged) {
+    // Name (and slug, matching the rename behaviour of the product routes)
+    if (name && name !== product.name) {
+      let slug = generateSlug(name);
+      const taken = await Product.findOne({ slug, _id: { $ne: product._id } }).select("_id").lean();
+      if (taken) slug = `${slug}-${Date.now().toString(36)}`;
+      changes.name = name;
+      changes.slug = slug;
+    }
+
+    const description = String(row.description ?? "");
+    if (description !== (product.description || "")) changes.description = description;
+  }
 
   // Stock and price are the two columns a purchase also moves, so they go
   // through the conflict rule instead of plain "sheet wins".
@@ -233,55 +314,58 @@ async function applySheetEdits(product, row) {
 
   Object.assign(changes, numeric.changes);
 
-  const categoryId = await resolveCategoryId(row.category);
-  if (categoryId && String(categoryId) !== String(product.category)) changes.category = categoryId;
+  // Everything below is a column a purchase cannot move, so it is only taken
+  // from the sheet when the seller actually changed the row.
+  if (sheetColumnsChanged) {
+    const categoryId = await resolveCategoryId(row.category);
+    if (categoryId && String(categoryId) !== String(product.category)) changes.category = categoryId;
 
-  const tags = row.tags ? row.tags.split(",").map((tag) => tag.trim()).filter(Boolean) : [];
-  if (tags.join("|") !== (product.tags || []).join("|")) changes.tags = tags;
+    const tags = row.tags ? row.tags.split(",").map((tag) => tag.trim()).filter(Boolean) : [];
+    if (tags.join("|") !== (product.tags || []).join("|")) changes.tags = tags;
 
-  // Images: the sheet only carries URLs, so re-use the publicId we already have
-  // for a URL instead of dropping it.
-  const imageUrls = row.imageUrls ? row.imageUrls.split(",").map((url) => url.trim()).filter(Boolean) : [];
-  let droppedImageIds = [];
+    // Images: the sheet only carries URLs, so re-use the publicId we already have
+    // for a URL instead of dropping it.
+    const imageUrls = row.imageUrls ? row.imageUrls.split(",").map((url) => url.trim()).filter(Boolean) : [];
 
-  if (imageUrls.join("|") !== (product.images || []).map((image) => image.url).join("|")) {
-    changes.images = imageUrls.map((url, index) => {
-      const known = (product.images || []).find((image) => image.url === url);
-      return {
-        url,
-        publicId: known?.publicId || "",
-        alt: name || product.name,
-        sortOrder: index,
-      };
-    });
+    if (imageUrls.join("|") !== (product.images || []).map((image) => image.url).join("|")) {
+      changes.images = imageUrls.map((url, index) => {
+        const known = (product.images || []).find((image) => image.url === url);
+        return {
+          url,
+          publicId: known?.publicId || "",
+          alt: name || product.name,
+          sortOrder: index,
+        };
+      });
 
-    // A photo URL deleted from the sheet drops that Cloudinary asset too, once
-    // the change is saved — otherwise the sheet could orphan a photo forever.
-    const keptImageIds = new Set(changes.images.map((image) => image.publicId).filter(Boolean));
-    droppedImageIds = publicIdsOf(product.images).filter((publicId) => !keptImageIds.has(publicId));
+      // A photo URL deleted from the sheet drops that Cloudinary asset too, once
+      // the change is saved — otherwise the sheet could orphan a photo forever.
+      const keptImageIds = new Set(changes.images.map((image) => image.publicId).filter(Boolean));
+      droppedImageIds = publicIdsOf(product.images).filter((publicId) => !keptImageIds.has(publicId));
+    }
+
+    // Status can be driven from the sheet (e.g. "inactive" to pull a product),
+    // but a sheet must never resurrect something an admin rejected — sellers use
+    // POST /products/:id/submit for that.
+    const status = VALID_STATUSES.includes(String(row.status || "").toLowerCase())
+      ? String(row.status).toLowerCase()
+      : null;
+    if (status && status !== product.status && product.status !== "rejected") {
+      changes.status = status;
+    }
+
+    const discountType = row.discountType && row.discountType !== "None" ? row.discountType : null;
+    const discountValue = Number(row.discountValue || 0);
+    if ((product.discount?.type || null) !== discountType) changes["discount.type"] = discountType;
+    if ((product.discount?.value ?? 0) !== discountValue) changes["discount.value"] = discountValue;
+
+    const weight = Number(row.weight || 0);
+    const shippingCost = Number(row.shippingCost || 0);
+    const freeShipping = parseBool(row.freeShipping);
+    if ((product.shipping?.weight || 0) !== weight) changes["shipping.weight"] = weight;
+    if ((product.shipping?.shippingCost || 0) !== shippingCost) changes["shipping.shippingCost"] = shippingCost;
+    if (Boolean(product.shipping?.freeShipping) !== freeShipping) changes["shipping.freeShipping"] = freeShipping;
   }
-
-  // Status can be driven from the sheet (e.g. "inactive" to pull a product),
-  // but a sheet must never resurrect something an admin rejected — sellers use
-  // POST /products/:id/submit for that.
-  const status = VALID_STATUSES.includes(String(row.status || "").toLowerCase())
-    ? String(row.status).toLowerCase()
-    : null;
-  if (status && status !== product.status && product.status !== "rejected") {
-    changes.status = status;
-  }
-
-  const discountType = row.discountType && row.discountType !== "None" ? row.discountType : null;
-  const discountValue = Number(row.discountValue || 0);
-  if ((product.discount?.type || null) !== discountType) changes["discount.type"] = discountType;
-  if ((product.discount?.value ?? 0) !== discountValue) changes["discount.value"] = discountValue;
-
-  const weight = Number(row.weight || 0);
-  const shippingCost = Number(row.shippingCost || 0);
-  const freeShipping = parseBool(row.freeShipping);
-  if ((product.shipping?.weight || 0) !== weight) changes["shipping.weight"] = weight;
-  if ((product.shipping?.shippingCost || 0) !== shippingCost) changes["shipping.shippingCost"] = shippingCost;
-  if (Boolean(product.shipping?.freeShipping) !== freeShipping) changes["shipping.freeShipping"] = freeShipping;
 
   const changedFields = Object.keys(changes);
   if (changedFields.length) {
@@ -302,6 +386,9 @@ async function applySheetEdits(product, row) {
     // Cells MongoDB owns (a purchase moved them) — the caller rewrites the row.
     stale: [...numeric.stale, ...variantEdits.stale],
     conflicts: [...numeric.conflicts, ...variantEdits.conflicts],
+    // Whether the seller really edited this row, and the hash to store either way.
+    sheetChanged: sheetColumnsChanged,
+    rowHash,
   };
 }
 
@@ -398,17 +485,32 @@ export async function importProductsFromSheet({ seller, store }) {
   const errors = [];
   const conflicts = [];
 
+  // Stamp every blank sellerId in ONE batch for the whole cycle instead of one
+  // write per row. Each row is verified against column A inside the call, so a
+  // row the seller moved meanwhile is skipped and retried next cycle.
+  const unstamped = rows
+    .filter((row) => !row.sellerId)
+    .map((row) => ({ row: row.sheetRow, sellerId, productId: row.productId || "" }));
+
+  if (unstamped.length) {
+    try {
+      const stamped = await updateSellerIdsInSheet(unstamped, spreadsheetId);
+      for (const entry of stamped.skipped) {
+        console.warn(
+          `[SheetSync] Row ${entry.row}: changed while importing (column A is "${entry.actual}") — seller id left for the next cycle`
+        );
+      }
+    } catch (error) {
+      console.error(`[SheetSync] Could not stamp seller ids in one batch: ${error.message}`);
+    }
+  }
+
   for (const row of rows) {
     try {
       // Rows written by the app carry the seller id; rows typed straight into
       // the sheet leave it blank. Both belong to this seller (it's their sheet),
       // so only an explicit mismatch is skipped.
       if (row.sellerId && row.sellerId !== sellerId) continue;
-
-      // Stamp the seller id so the column fills itself in for next time.
-      if (!row.sellerId) {
-        await updateSellerIdInSheet(row.sheetRow, sellerId, spreadsheetId);
-      }
 
       // Row already tied to a product → the sheet is the source of truth for the
       // columns it carries, so price/stock/description edits come back in here.
@@ -436,12 +538,18 @@ export async function importProductsFromSheet({ seller, store }) {
           // stale sheet number from being sold a second time (and it self-heals
           // a stock mirror whose Sheets write failed earlier).
           if (edits.stale.length) {
-            // Also refreshes the reconciliation baseline.
-            await syncProductToSheet(existingProduct);
-          } else if (edits.changedFields.length || edits.variantChanges.length) {
-            // The seller's edits were applied, so they are the new baseline —
-            // otherwise the next cycle would read them back as a conflict.
-            await rememberSheetBaseline(existingProduct);
+            // Also refreshes the reconciliation baseline. The row number is
+            // passed through so the write only costs one single-cell read.
+            await syncProductToSheet(existingProduct, row.sheetRow);
+          } else if (
+            edits.changedFields.length ||
+            edits.variantChanges.length ||
+            edits.sheetChanged
+          ) {
+            // The seller's edits were applied (or the row already matched), so
+            // this row is the new baseline — including its hash, which is what
+            // keeps an unchanged sheet row from reverting an app edit.
+            await rememberSheetBaseline(existingProduct, null, edits.rowHash);
           }
 
           if (edits.conflicts.length) {
@@ -553,14 +661,46 @@ export async function importProductsFromSheet({ seller, store }) {
       }
 
       if (aiDescription) {
-        await updateProductDescriptionInSheet(row.sheetRow, aiDescription, spreadsheetId);
+        // Guarded write: only while column C still holds the name we read.
+        const written = await updateProductDescriptionInSheet(
+          row.sheetRow,
+          aiDescription,
+          spreadsheetId,
+          { productName: row.productName }
+        );
+
+        if (!written) {
+          throw new Error("Row changed while importing — description not written, retried next cycle");
+        }
       }
 
       const status = VALID_STATUSES.includes(String(row.status || "").toLowerCase())
         ? String(row.status).toLowerCase()
         : "active";
 
+      // Idempotent import: the id goes into the sheet BEFORE the product exists.
+      // If that write fails nothing is created, so the same row is retried on
+      // the next cycle instead of being imported a second time as a duplicate.
+      const newId =
+        row.productId && mongoose.isValidObjectId(row.productId)
+          ? new mongoose.Types.ObjectId(row.productId)
+          : new mongoose.Types.ObjectId();
+
+      const idWrite = await updateProductIdInSheet(row.sheetRow, newId.toString(), spreadsheetId, {
+        currentId: row.productId || "",
+      });
+
+      if (!idWrite) {
+        throw new Error("Row changed while importing — id not written, retried next cycle");
+      }
+
+      if (await Product.exists({ _id: newId })) {
+        skipped.push({ row: row.sheetRow, productId: newId.toString(), reason: "Already imported" });
+        continue;
+      }
+
       const product = await Product.create({
+        _id: newId,
         seller: seller._id,
         store: storeId,
         name: row.productName,
@@ -587,12 +727,15 @@ export async function importProductsFromSheet({ seller, store }) {
         publishedAt: new Date(),
       });
 
-      // Write the generated MongoDB id back so the row is never imported twice
-      await updateProductIdInSheet(row.sheetRow, product._id.toString(), spreadsheetId);
-
-      // The row and MongoDB now agree; imported products never carry variants
-      // yet, so there is nothing per-variant to baseline.
-      await rememberSheetBaseline(product, []);
+      // The row and MongoDB now agree (the id was written before the create), so
+      // record the hash of what the sheet holds — including the AI description
+      // written above — as the reconciliation baseline. Imported products never
+      // carry variants yet, so there is nothing per-variant to baseline.
+      await rememberSheetBaseline(
+        product,
+        [],
+        hashSheetRow({ ...row, description: finalDescription })
+      );
 
       imported.push({
         row: row.sheetRow,
@@ -627,8 +770,20 @@ export async function syncAllStoreSheets() {
     try {
       const seller = await Seller.findById(store.seller).select("_id isVerified isActive").lean();
 
-      // Only approved, active sellers sync.
-      if (!seller?.isVerified || !seller.isActive) continue;
+      // Only approved, active sellers sync — and say so, otherwise a store that
+      // silently stops syncing looks like a broken sheet.
+      if (!seller) {
+        console.log(`[SheetSync] Skipped ${store.name} — seller record not found`);
+        continue;
+      }
+      if (!seller.isVerified) {
+        console.log(`[SheetSync] Skipped ${store.name} — seller is not verified yet`);
+        continue;
+      }
+      if (!seller.isActive) {
+        console.log(`[SheetSync] Skipped ${store.name} — seller account is inactive`);
+        continue;
+      }
 
       const outcome = await importProductsFromSheet({ seller, store });
 
@@ -655,7 +810,11 @@ export async function syncAllStoreSheets() {
       }
     } catch (error) {
       const message = error?.response?.data?.error?.message || error.message;
-      if (message.includes("invalid_grant") || message.includes("Google OAuth authorization required")) {
+      if (
+        error?.code === "GOOGLE_REAUTH_REQUIRED" ||
+        message.includes("invalid_grant") ||
+        message.includes("Google OAuth authorization required")
+      ) {
         const baseUrl =
           process.env.BACKEND_URL ||
           process.env.RENDER_EXTERNAL_URL ||
@@ -665,11 +824,105 @@ export async function syncAllStoreSheets() {
       } else {
         console.error(`[SheetSync] ${store.name} failed: ${message}`);
       }
-      results.push({ store: store.name, error: message });
+      results.push({ store: store.name, storeId: String(store._id), error: message });
     }
   }
 
   return results;
+}
+
+/**
+ * Run one import cycle behind the module-level guard, and remember what it did.
+ * The scheduler, the boot run and POST /api/admin/sheets/run-sync all go through
+ * here, so two of them can never overlap.
+ *
+ * @param {{source?: string}} [options]
+ * @returns {Promise<{skipped: boolean, summary?: object, results?: object[]}>}
+ */
+export async function runSheetSyncOnce(options = {}) {
+  const source = options.source || "schedule";
+
+  if (running) {
+    console.warn(`[SheetSync] ${source} run skipped — the previous cycle is still running`);
+    return { skipped: true };
+  }
+
+  running = true;
+  const startedAt = new Date();
+  resetSheetsRetryCount();
+
+  try {
+    const results = await syncAllStoreSheets();
+    const summary = summarizeCycle(results);
+    summary.retries = getSheetsRetryCount();
+
+    lastCycle = { startedAt, finishedAt: new Date(), summary, error: null, source };
+
+    console.log(
+      `[SheetSync] Cycle (${source}) done — ${summary.stores} store(s), ` +
+        `${summary.imported} imported, ${summary.updated} updated, ` +
+        `${summary.skipped} skipped, ${summary.errored} errored, ` +
+        `${summary.retries} retried`
+    );
+
+    return { skipped: false, summary, results };
+  } catch (error) {
+    lastCycle = {
+      startedAt,
+      finishedAt: new Date(),
+      summary: null,
+      error: error.message,
+      source,
+    };
+    throw error;
+  } finally {
+    // Always released — a thrown cycle must not wedge the scheduler forever.
+    running = false;
+  }
+}
+
+export function isSheetSyncRunning() {
+  return running;
+}
+
+/** Snapshot for GET /api/admin/sheets/health. */
+export function getSheetSyncHealth() {
+  return {
+    running,
+    lastCycleStart: lastCycle.startedAt,
+    lastCycleEnd: lastCycle.finishedAt,
+    lastResult: lastCycle.summary,
+    lastError: lastCycle.error,
+    lastSource: lastCycle.source,
+  };
+}
+
+// Per-cycle counters from the results syncAllStoreSheets() returns.
+function summarizeCycle(results = []) {
+  const summary = {
+    stores: results.length,
+    imported: 0,
+    updated: 0,
+    skipped: 0,
+    errored: 0,
+    conflicts: 0,
+    retries: 0,
+  };
+
+  for (const result of results) {
+    if (result.error) {
+      summary.errored += 1;
+      continue;
+    }
+
+    summary.imported += result.imported?.length || 0;
+    summary.updated += result.updated?.length || 0;
+    summary.skipped += result.skipped?.length || 0;
+    summary.errored += result.errors?.length || 0;
+    summary.conflicts += result.conflicts?.length || 0;
+  }
+
+  return summary;
 }
 
 /**
@@ -688,12 +941,7 @@ export function startSheetSync(options = {}) {
 
   const run = async () => {
     try {
-      const results = await syncAllStoreSheets();
-      const added = results.reduce((sum, r) => sum + (r.imported?.length || 0), 0);
-      const changed = results.reduce((sum, r) => sum + (r.updated?.length || 0), 0);
-      if (added || changed) {
-        console.log(`[SheetSync] Cycle done — ${added} imported, ${changed} updated`);
-      }
+      await runSheetSyncOnce({ source: "schedule" });
     } catch (error) {
       console.error("[SheetSync] Cycle failed:", error.message);
     }

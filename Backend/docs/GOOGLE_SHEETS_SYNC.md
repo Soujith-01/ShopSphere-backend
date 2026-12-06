@@ -195,16 +195,36 @@ idempotent re-sync (no duplicate rows), in-place status update, and item lookup 
 | POST | `/api/seller/sheets/inventory` | Rebuild the Inventory tab (creates it on first use) |
 | POST | `/api/seller/products/import-from-sheet` | Products-only import (same importer as the 5-min job) |
 | POST | `/api/seller/store/sheet/reshare` | Re-share/repair access to the seller's spreadsheet |
+| GET | `/api/admin/sheets/health` | Admin only: last cycle start/end, per-cycle summary, last error, token validity |
+| POST | `/api/admin/sheets/run-sync` | Admin **or** `x-cron-secret` header: run one cycle now, same overlap guard as the timer |
 
 ## Environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `GOOGLE_SPREADSHEET_ID` | — | Platform-wide fallback sheet (stores get their own) |
+| `GOOGLE_CREDENTIALS_JSON` | — | OAuth client JSON, for hosts without a writable `credentials/` folder (alternative to `GOOGLE_CREDENTIALS_PATH`) |
+| `GOOGLE_CREDENTIALS_PATH` | `Backend/credentials/google-credentials.json` | OAuth client file for local development |
+| `GOOGLE_TOKEN_JSON` | — | The installed token JSON. Refreshed tokens stay in memory when this is set, so copy the newest JSON back into it after a re-auth |
+| `GOOGLE_TOKEN_PATH` | `Backend/credentials/token.json` | Token file used when `GOOGLE_TOKEN_JSON` is absent |
 | `GOOGLE_REDIRECT_URI` | first value in the credentials file | OAuth callback used to install the Sheets/Drive token |
+| `BACKEND_URL` | — | Public backend origin, used to build the re-auth link that sync failures print |
+| `GOOGLE_SPREADSHEET_ID` | — | Platform-wide fallback sheet (stores get their own) |
 | `SHEET_SYNC_ENABLED` | `true` | Set `false` to disable the background job |
 | `SHEET_SYNC_INTERVAL_MS` | `300000` (5 min) | Background sync cadence |
 | `SHEET_SYNC_RUN_ON_START` | `true` | Run one cycle at boot (catches rows added while the server was down) |
+| `SHEETS_CRON_SECRET` | — | When set, `POST /api/admin/sheets/run-sync` also accepts this value in the `x-cron-secret` header |
+
+> **Consent screen:** the Google OAuth consent screen for the project must be **In
+> production**. While it is in *Testing*, Google expires the refresh token after 7
+> days, so every store's sync starts failing with `invalid_grant` once a week.
+>
+> **Sleeping hosts:** a host that spins down cannot run the 5-minute timer. Point a
+> cron service at `POST /api/admin/sheets/run-sync` with the `x-cron-secret`
+> header; the cycle is skipped with HTTP 409 if one is already running.
+>
+> **Credential files:** `Backend/credentials/`, `token.json` and
+> `google-credentials.json` are git-ignored. Never commit them; rotate any token
+> that has ever been pushed.
 
 ## Returns and refunds
 

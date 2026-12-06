@@ -30,6 +30,8 @@ pnpm-debug.log*
 # Local-only credentials and API scratch files
 Backend/credentials/
 Backend/http/
+**/token.json
+**/google-credentials.json
 
 # Editor and OS files
 .DS_Store

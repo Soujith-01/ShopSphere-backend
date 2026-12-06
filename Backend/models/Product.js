@@ -127,6 +127,10 @@ const productSchema = new mongoose.Schema(
       stock: { type: Number, default: null },
       price: { type: Number, default: null },
       variants: { type: Map, of: variantBaselineSchema, default: undefined },
+      // Hash of the row's non-stock/price columns as last synced in either
+      // direction. A row whose hash still matches was not edited by the seller,
+      // so it must not overwrite an app edit whose sheet push failed.
+      rowHash: { type: String, default: "" },
       syncedAt: { type: Date, default: null },
     },
 

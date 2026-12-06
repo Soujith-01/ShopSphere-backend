@@ -350,11 +350,15 @@ GEMINI_EMBEDDING_MODEL=text-embedding-004
 GEMINI_EMBEDDING_DIMENSIONS=768   # must equal the Atlas vector index dimension
 ATLAS_VECTOR_INDEX_NAME=product_embedding_index
 # Google Sheets sync (optional — every store gets its own spreadsheet)
-GOOGLE_SPREADSHEET_ID=fallback-shared-sheet-id   # stores created before personal sheets
+GOOGLE_CREDENTIALS_JSON=                         # OAuth client JSON, for hosts with no writable credentials folder
+GOOGLE_TOKEN_JSON=                               # installed token JSON; refreshed tokens stay in memory
 GOOGLE_REDIRECT_URI=                             # OAuth callback used to install the Sheets token
+BACKEND_URL=                                     # public origin, used by the re-auth link sync failures print
+GOOGLE_SPREADSHEET_ID=fallback-shared-sheet-id   # stores created before personal sheets
 SHEET_SYNC_ENABLED=true                          # false disables the background job
 SHEET_SYNC_INTERVAL_MS=300000                    # 5 min
 SHEET_SYNC_RUN_ON_START=true                     # one cycle at boot
+SHEETS_CRON_SECRET=                              # lets POST /api/admin/sheets/run-sync be called by a cron service
 ```
 > JWT signing/verification falls back to `JWT_SECRET` when the dedicated access/refresh secrets are absent — one variable is enough to run.
 

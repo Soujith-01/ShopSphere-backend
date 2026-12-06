@@ -27,6 +27,120 @@ const SCOPES = [
   "https://www.googleapis.com/auth/userinfo.profile"
 ];
 
+// ---------------------------------------------------------------------------
+// Retry handling
+//
+// Google answers 429 (quota) and 5xx while it has its own incidents, and those
+// clear up on their own. Everything else (401, 403, 404, 400, an expired
+// refresh token) is a real problem and is rethrown without retrying.
+// ---------------------------------------------------------------------------
+
+const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
+
+// Retries performed since the current sync cycle started (reported in its log).
+let retryCount = 0;
+
+export function getSheetsRetryCount() {
+  return retryCount;
+}
+
+export function resetSheetsRetryCount() {
+  retryCount = 0;
+}
+
+const errorMessageOf = (error) =>
+  error?.response?.data?.error?.message || error?.message || String(error);
+
+// gaxios puts the HTTP status on response.status; a bare numeric `code` (tests,
+// some proxies) counts as well.
+function errorStatusOf(error) {
+  const status = Number(error?.response?.status ?? error?.code);
+  return Number.isInteger(status) ? status : null;
+}
+
+// A revoked or expired refresh token needs a human, not another attempt. The
+// message keeps "invalid_grant" because syncAllStoreSheets prints the re-auth
+// URL for exactly that string.
+function toSheetsError(error) {
+  if (error?.code === "GOOGLE_REAUTH_REQUIRED") return error;
+
+  const message = errorMessageOf(error);
+  if (String(message).includes("invalid_grant")) {
+    const wrapped = new Error(
+      `Google OAuth token is no longer valid (invalid_grant) — re-authorise at /api/google/auth. ${message}`
+    );
+    wrapped.code = "GOOGLE_REAUTH_REQUIRED";
+    wrapped.cause = error;
+    return wrapped;
+  }
+
+  return error;
+}
+
+/**
+ * Run one Google API call, retrying transient failures with exponential backoff
+ * and jitter. 429, 500, 502, 503 and 504 are retried; anything else — and the
+ * final attempt — is rethrown immediately.
+ *
+ * @param {() => Promise<any>} fn the API call
+ * @param {number} [tries=4] maximum attempts, including the first one
+ */
+export async function withRetry(fn, tries = 4) {
+  const attempts = Math.max(1, Number(tries) || 4);
+  let lastError;
+
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      const status = errorStatusOf(error);
+
+      if (status === null || !RETRYABLE_STATUSES.has(status) || attempt === attempts) {
+        throw toSheetsError(error);
+      }
+
+      retryCount += 1;
+      // 300 ms, 600 ms, 1200 ms … with ±25 % jitter so parallel stores spread out.
+      const delay = Math.round(300 * 2 ** (attempt - 1) * (0.75 + Math.random() * 0.5));
+      console.warn(
+        `⚠️ [Google Sheets] Google answered ${status} — retrying in ${delay} ms (attempt ${attempt + 1}/${attempts})`
+      );
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+
+  throw toSheetsError(lastError);
+}
+
+// ---------------------------------------------------------------------------
+// Cached state
+//
+// One OAuth client per process (see getAuthenticatedClient), a short-lived
+// Products cache shared by the manual import and the scheduler, and the
+// "Orders tab is verified" flag that stops every order from re-checking tabs
+// and headers.
+// ---------------------------------------------------------------------------
+
+const PRODUCTS_CACHE_TTL_MS = 30 * 1000;
+const ORDERS_TAB_TTL_MS = 10 * 60 * 1000;
+
+let cachedClient = null;
+let cachedCredentials = null;
+// Refreshed tokens kept in memory when GOOGLE_TOKEN_JSON is used (hosting with
+// an ephemeral filesystem, where the file would not survive a restart).
+let inMemoryTokens = null;
+let envTokenWarningShown = false;
+
+const productsCache = new Map(); // spreadsheetId -> { at, rows }
+const ordersTabVerified = new Map(); // spreadsheetId -> timestamp
+
+// Drop the Products cache for one spreadsheet — every write to that tab calls
+// this so the scheduler never imports a row it has already read.
+export function invalidateProductsCache(spreadsheetId) {
+  if (spreadsheetId) productsCache.delete(spreadsheetId);
+}
+
 function getCredentialsData() {
   if (process.env.GOOGLE_CREDENTIALS_JSON) {
     try {
@@ -46,6 +160,9 @@ function getCredentialsData() {
 }
 
 function getTokenData() {
+  // A token refreshed at runtime beats whatever is on disk or in the env var.
+  if (inMemoryTokens) return inMemoryTokens;
+
   if (process.env.GOOGLE_TOKEN_JSON) {
     try {
       return typeof process.env.GOOGLE_TOKEN_JSON === "string"
@@ -96,53 +213,94 @@ export function getAuthorizationUrl(customRedirectUri = null) {
 export async function saveToken(code, customRedirectUri = null) {
   const oauth2Client = getOAuth2Client(customRedirectUri);
 
-  const { tokens } = await oauth2Client.getToken(code);
+  const { tokens } = await withRetry(() => oauth2Client.getToken(code));
 
   oauth2Client.setCredentials(tokens);
 
-  try {
-    const tokenDir = path.dirname(TOKEN_PATH);
-    if (!fs.existsSync(tokenDir)) {
-      fs.mkdirSync(tokenDir, { recursive: true });
-    }
-    fs.writeFileSync(
-      TOKEN_PATH,
-      JSON.stringify(tokens, null, 2)
-    );
-  } catch (err) {
-    console.error("⚠️ [Google Sheets] Could not write token file:", err.message);
+  // A new grant replaces whatever the cached client was holding, so the next
+  // call rebuilds the client from these tokens.
+  inMemoryTokens = tokens;
+  resetAuthClientCache();
+
+  if (process.env.GOOGLE_TOKEN_JSON) {
+    warnEnvTokenOnce();
+  } else {
+    writeTokenFile(tokens);
   }
 
   return tokens;
 }
 
+// Remind the operator exactly once per process that a refreshed token in an
+// env-var deployment only lives in memory. The token itself is never logged.
+function warnEnvTokenOnce() {
+  if (envTokenWarningShown) return;
+  envTokenWarningShown = true;
+  console.warn(
+    "[Google Sheets] GOOGLE_TOKEN_JSON is set, so a refreshed token now lives only in this process. Copy the latest token JSON into the GOOGLE_TOKEN_JSON environment variable so it survives a restart."
+  );
+}
+
+// Writing must never throw: on a read-only or ephemeral filesystem the token
+// simply stays in memory for the life of the process.
+function writeTokenFile(tokens) {
+  try {
+    const tokenDir = path.dirname(TOKEN_PATH);
+    if (!fs.existsSync(tokenDir)) fs.mkdirSync(tokenDir, { recursive: true });
+    fs.accessSync(tokenDir, fs.constants.W_OK);
+    fs.writeFileSync(TOKEN_PATH, JSON.stringify(tokens, null, 2));
+    return true;
+  } catch (err) {
+    console.warn(
+      "[Google Sheets] Could not persist the refreshed token (filesystem is not writable); keeping it in memory:",
+      err.message
+    );
+    return false;
+  }
+}
+
+// Google hands out a new access token when the current one expires. Keep the
+// merged credentials in memory, then persist them where the deployment can.
+function persistRefreshedTokens(client, tokens) {
+  const merged = { ...client.credentials, ...tokens };
+  inMemoryTokens = merged;
+  cachedCredentials = merged;
+
+  if (process.env.GOOGLE_TOKEN_JSON) {
+    warnEnvTokenOnce();
+    return;
+  }
+
+  writeTokenFile(merged);
+}
+
+// Drop the cached client so the next call re-reads the stored token. Used after
+// saveToken() installs a new grant.
+export function resetAuthClientCache() {
+  cachedClient = null;
+  cachedCredentials = null;
+}
+
 async function getAuthenticatedClient() {
+  if (cachedClient && cachedCredentials) return cachedClient;
+
   const oauth2Client = getOAuth2Client();
 
   const token = getTokenData();
   if (!token) {
-    throw new Error("Google OAuth authorization required.");
+    const error = new Error("Google OAuth authorization required.");
+    error.code = "GOOGLE_REAUTH_REQUIRED";
+    throw error;
   }
 
   oauth2Client.setCredentials(token);
+  cachedCredentials = token;
 
-  // Persist auto-refreshed access tokens. Without this the refreshed token only
-  // lives in memory, so every request re-reads the stale token from disk and
-  // refreshes again — and a revoked/expired refresh token then breaks Sheets
-  // writes silently until someone re-runs the OAuth flow.
-  oauth2Client.on("tokens", (tokens) => {
-    try {
-      const merged = { ...oauth2Client.credentials, ...tokens };
-      const tokenDir = path.dirname(TOKEN_PATH);
-      if (!fs.existsSync(tokenDir)) {
-        fs.mkdirSync(tokenDir, { recursive: true });
-      }
-      fs.writeFileSync(TOKEN_PATH, JSON.stringify(merged, null, 2));
-    } catch (err) {
-      console.error("⚠️ [Google Sheets] Could not persist refreshed token:", err.message);
-    }
-  });
+  // Attached once per client (not once per call): auto-refreshed access tokens
+  // are kept in memory and persisted as Google hands them out.
+  oauth2Client.on("tokens", (tokens) => persistRefreshedTokens(oauth2Client, tokens));
 
+  cachedClient = oauth2Client;
   return oauth2Client;
 }
 
@@ -172,14 +330,17 @@ function columnLetter(index) {
 //   [{ title: "Orders", gid: 123456789 }, …]
 // Pass an existing client to avoid authenticating twice in one call chain.
 export async function getSheetTabs(spreadsheetId, client = null) {
-  const auth = await getAuthenticatedClient();
+  // Reuse the caller's Sheets client when it has one — a cycle should
+  // authenticate once, not once per helper.
+  const sheets =
+    client || google.sheets({ version: "v4", auth: await getAuthenticatedClient() });
 
-  const sheets = client || google.sheets({ version: "v4", auth });
-
-  const response = await sheets.spreadsheets.get({
-    spreadsheetId,
-    fields: "sheets.properties.title,sheets.properties.sheetId"
-  });
+  const response = await withRetry(() =>
+    sheets.spreadsheets.get({
+      spreadsheetId,
+      fields: "sheets.properties.title,sheets.properties.sheetId",
+    })
+  );
 
   return (response.data.sheets || [])
     .map((sheet) => ({ title: sheet.properties?.title, gid: sheet.properties?.sheetId }))
@@ -217,21 +378,25 @@ export async function ensureSheetTab(spreadsheetId, title, headers = [], options
   if (!existed) {
     if (!create) return { exists: false, created: false };
 
-    await sheets.spreadsheets.batchUpdate({
-      spreadsheetId,
-      requestBody: {
-        requests: [{ addSheet: { properties: { title } } }],
-      },
-    });
+    await withRetry(() =>
+      sheets.spreadsheets.batchUpdate({
+        spreadsheetId,
+        requestBody: {
+          requests: [{ addSheet: { properties: { title } } }],
+        },
+      })
+    );
   }
 
   if (headers.length) {
-    await sheets.spreadsheets.values.update({
-      spreadsheetId,
-      range: `${title}!A1:${columnLetter(headers.length)}1`,
-      valueInputOption: "RAW",
-      requestBody: { values: [headers] },
-    });
+    await withRetry(() =>
+      sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: `${title}!A1:${columnLetter(headers.length)}1`,
+        valueInputOption: "RAW",
+        requestBody: { values: [headers] },
+      })
+    );
   }
 
   return { exists: true, created: !existed };
@@ -243,10 +408,12 @@ export async function getSheetValues(spreadsheetId, range) {
 
   const sheets = google.sheets({ version: "v4", auth });
 
-  const response = await sheets.spreadsheets.values.get({
-    spreadsheetId,
-    range,
-  });
+  const response = await withRetry(() =>
+    sheets.spreadsheets.values.get({
+      spreadsheetId,
+      range,
+    })
+  );
 
   return response.data.values || [];
 }
@@ -259,13 +426,15 @@ export async function appendSheetValues(spreadsheetId, range, values) {
 
   const sheets = google.sheets({ version: "v4", auth });
 
-  const response = await sheets.spreadsheets.values.append({
-    spreadsheetId,
-    range,
-    valueInputOption: "USER_ENTERED",
-    insertDataOption: "INSERT_ROWS",
-    requestBody: { values },
-  });
+  const response = await withRetry(() =>
+    sheets.spreadsheets.values.append({
+      spreadsheetId,
+      range,
+      valueInputOption: "USER_ENTERED",
+      insertDataOption: "INSERT_ROWS",
+      requestBody: { values },
+    })
+  );
 
   return response.data;
 }
@@ -276,12 +445,14 @@ export async function updateSheetValues(spreadsheetId, range, values) {
 
   const sheets = google.sheets({ version: "v4", auth });
 
-  const response = await sheets.spreadsheets.values.update({
-    spreadsheetId,
-    range,
-    valueInputOption: "USER_ENTERED",
-    requestBody: { values },
-  });
+  const response = await withRetry(() =>
+    sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range,
+      valueInputOption: "USER_ENTERED",
+      requestBody: { values },
+    })
+  );
 
   return response.data;
 }
@@ -297,10 +468,12 @@ export async function clearSheetValues(spreadsheetId, range) {
 
   const sheets = google.sheets({ version: "v4", auth });
 
-  const response = await sheets.spreadsheets.values.clear({
-    spreadsheetId,
-    range,
-  });
+  const response = await withRetry(() =>
+    sheets.spreadsheets.values.clear({
+      spreadsheetId,
+      range,
+    })
+  );
 
   return response.data;
 }
@@ -339,10 +512,18 @@ const rowToValues = (row) =>
  * @returns {Promise<{exists: boolean, created: boolean, reset: boolean}>}
  */
 export async function createOrdersSheet(spreadsheetId) {
+  // Orders used to re-list the tabs and re-read the header row on every single
+  // order. Ten minutes of trust per spreadsheet removes both round-trips.
+  const verifiedAt = ordersTabVerified.get(spreadsheetId);
+  if (verifiedAt && Date.now() - verifiedAt < ORDERS_TAB_TTL_MS) {
+    return { exists: true, created: false, reset: false, cached: true };
+  }
+
   const exists = (await getSheetTitles(spreadsheetId)).includes(SHEET_TABS.orders);
 
   if (!exists) {
     await ensureSheetTab(spreadsheetId, SHEET_TABS.orders, ORDER_HEADERS);
+    ordersTabVerified.set(spreadsheetId, Date.now());
     return { exists: true, created: true, reset: false };
   }
 
@@ -352,7 +533,23 @@ export async function createOrdersSheet(spreadsheetId) {
     current.length === ORDER_HEADERS.length &&
     ORDER_HEADERS.every((header, index) => current[index] === header);
 
-  if (matches) return { exists: true, created: false, reset: false };
+  if (matches) {
+    ordersTabVerified.set(spreadsheetId, Date.now());
+    return { exists: true, created: false, reset: false };
+  }
+
+  // Never clear rows on a read that cannot be trusted. An empty header row is
+  // either a brand-new tab or a failed/truncated read, and a row that starts
+  // with orderId but is shorter than the schema is a partial read of this tab.
+  const nonEmpty = current.some((value) => value);
+  const looksPartial = nonEmpty && current[0] === ORDER_HEADERS[0];
+
+  if (!nonEmpty || looksPartial) {
+    console.warn(
+      `⚠️ [Google Sheets] Orders header on ${spreadsheetId} looks ${nonEmpty ? "partial" : "empty"} (${current.length} cell(s)) — leaving the tab untouched instead of clearing it`
+    );
+    return { exists: true, created: false, reset: false, skipped: true };
+  }
 
   console.warn(
     `⚠️ [Google Sheets] Orders tab on ${spreadsheetId} had ${current.length} column(s) — rewriting it to the current ${ORDER_HEADERS.length}-column schema`
@@ -360,6 +557,7 @@ export async function createOrdersSheet(spreadsheetId) {
 
   await clearSheetValues(spreadsheetId, ORDERS_BODY_RANGE);
   await updateSheetValues(spreadsheetId, ORDERS_HEADER_RANGE, [ORDER_HEADERS]);
+  ordersTabVerified.set(spreadsheetId, Date.now());
 
   return { exists: true, created: false, reset: true };
 }
@@ -423,6 +621,19 @@ export async function updateOrderInSheet(rowNumber, row, spreadsheetId) {
   );
 }
 
+/**
+ * Token-only health check: refresh the access token once without touching a
+ * spreadsheet. Used by /api/admin/sheets/health when there is no fallback
+ * spreadsheet configured to probe.
+ */
+export async function verifyGoogleToken() {
+  const auth = await getAuthenticatedClient();
+  const response = await withRetry(() => auth.getAccessToken());
+
+  if (!response?.token) throw new Error("Google did not return an access token");
+  return true;
+}
+
 export async function testSheetsConnection() {
   const auth = await getAuthenticatedClient();
 
@@ -431,9 +642,11 @@ export async function testSheetsConnection() {
     auth
   });
 
-  const response = await sheets.spreadsheets.get({
-    spreadsheetId: process.env.GOOGLE_SPREADSHEET_ID
-  });
+  const response = await withRetry(() =>
+    sheets.spreadsheets.get({
+      spreadsheetId: process.env.GOOGLE_SPREADSHEET_ID,
+    })
+  );
 
   return response.data.properties.title;
 }
@@ -516,21 +729,36 @@ export async function addProductToSheet(product, customSpreadsheetId) {
     product.updatedAt || new Date().toISOString()
   ]];
 
-  const response = await sheets.spreadsheets.values.append({
-    spreadsheetId,
-    range: "Products!A:S",
-    valueInputOption: "USER_ENTERED",
-    insertDataOption: "INSERT_ROWS",
-    requestBody: {
-      values
-    }
-  });
+  const response = await withRetry(() =>
+    sheets.spreadsheets.values.append({
+      spreadsheetId,
+      range: "Products!A:S",
+      valueInputOption: "USER_ENTERED",
+      insertDataOption: "INSERT_ROWS",
+      requestBody: {
+        values,
+      },
+    })
+  );
+
+  invalidateProductsCache(spreadsheetId);
 
   return response.data;
 }
 
 
-export async function updateProductInSheet(product, customSpreadsheetId) {
+/**
+ * Rewrite one product's row.
+ *
+ * @param {object} product
+ * @param {string} [customSpreadsheetId]
+ * @param {number|null} [knownRow] row number a caller already read. When given,
+ *   column A is re-read once to confirm the row still belongs to this product
+ *   before writing — a seller inserting or sorting rows mid-cycle would
+ *   otherwise shift another product's data under us. A mismatch falls back to
+ *   the full scan.
+ */
+export async function updateProductInSheet(product, customSpreadsheetId, knownRow = null) {
   const auth = await getAuthenticatedClient();
 
   const sheets = google.sheets({
@@ -540,31 +768,48 @@ export async function updateProductInSheet(product, customSpreadsheetId) {
 
   const spreadsheetId = customSpreadsheetId || product.spreadsheetId || process.env.GOOGLE_SPREADSHEET_ID;
 
-  // Find the row using productId
-  const response = await sheets.spreadsheets.values.get({
-    spreadsheetId,
-    range: "Products!A:S",
-  });
-
-  const rows = response.data.values || [];
-
   const productId = product._id?.toString() || product.productId?.toString();
 
-  // The `variants` column carries the real variants (per-variant stock) when the
-  // caller supplies them. Older callers only pass the option templates, so fall
-  // back to those rather than blanking the column.
-  const variantsValue = product.variants ?? product.variantOptions ?? "";
+  let rowIndex = -1;
 
-  const rowIndex = rows.findIndex(
-    (row, index) =>
-      index > 0 && row[0] === productId
-  );
+  if (knownRow) {
+    const check = await withRetry(() =>
+      sheets.spreadsheets.values.get({
+        spreadsheetId,
+        range: `Products!A${knownRow}`,
+      })
+    );
+    const currentId = String(check.data.values?.[0]?.[0] ?? "").trim();
+    if (currentId === String(productId).trim()) rowIndex = knownRow - 1;
+  }
+
+  // No known row, or the row moved: scan the tab once.
+  if (rowIndex === -1) {
+    const response = await withRetry(() =>
+      sheets.spreadsheets.values.get({
+        spreadsheetId,
+        range: "Products!A:S",
+      })
+    );
+
+    const rows = response.data.values || [];
+
+    rowIndex = rows.findIndex(
+      (row, index) =>
+        index > 0 && row[0] === productId
+    );
+  }
 
   if (rowIndex === -1) {
     throw new Error(
       `Product ${productId} not found in Google Sheets`
     );
   }
+
+  // The `variants` column carries the real variants (per-variant stock) when the
+  // caller supplies them. Older callers only pass the option templates, so fall
+  // back to those rather than blanking the column.
+  const variantsValue = product.variants ?? product.variantOptions ?? "";
 
   const categoryName = await resolveCategoryName(product.category || product.categoryName);
 
@@ -608,21 +853,27 @@ export async function updateProductInSheet(product, customSpreadsheetId) {
       : "",
   ]];
 
-  await sheets.spreadsheets.values.update({
-    spreadsheetId,
+  await withRetry(() =>
+    sheets.spreadsheets.values.update({
+      spreadsheetId,
 
-    range: `Products!A${rowIndex + 1}:S${rowIndex + 1}`,
+      range: `Products!A${rowIndex + 1}:S${rowIndex + 1}`,
 
-    valueInputOption: "USER_ENTERED",
+      valueInputOption: "USER_ENTERED",
 
-    requestBody: {
-      values,
-    },
-  });
+      requestBody: {
+        values,
+      },
+    })
+  );
+
+  invalidateProductsCache(spreadsheetId);
 
   return {
     row: rowIndex + 1,
     productId,
+    // The row exactly as written — sheetSync hashes it as the synced baseline.
+    values: values[0],
   };
 }
 
@@ -637,20 +888,30 @@ export async function getProductsFromSheet(customSpreadsheetId) {
 
   const spreadsheetId = customSpreadsheetId || process.env.GOOGLE_SPREADSHEET_ID;
 
-  const response = await sheets.spreadsheets.values.get({
-    spreadsheetId,
-    range: "Products!A:S",
-  });
+  // A manual import right after a scheduler tick (or the other way round) must
+  // not read the same tab twice. Every write to Products invalidates this.
+  const cached = productsCache.get(spreadsheetId);
+  if (cached && Date.now() - cached.at < PRODUCTS_CACHE_TTL_MS) {
+    return cached.rows.map((row) => ({ ...row }));
+  }
+
+  const response = await withRetry(() =>
+    sheets.spreadsheets.values.get({
+      spreadsheetId,
+      range: "Products!A:S",
+    })
+  );
 
   const rows = response.data.values || [];
 
   if (rows.length <= 1) {
+    productsCache.set(spreadsheetId, { at: Date.now(), rows: [] });
     return [];
   }
 
   const headers = rows[0];
 
-  return rows.slice(1).map((row, index) => {
+  const products = rows.slice(1).map((row, index) => {
     const product = {};
 
     headers.forEach((header, i) => {
@@ -662,66 +923,32 @@ export async function getProductsFromSheet(customSpreadsheetId) {
 
     return product;
   });
+
+  productsCache.set(spreadsheetId, { at: Date.now(), rows: products });
+
+  return products.map((row) => ({ ...row }));
 }
 
+
+// Re-read the identifying cell of a row found earlier in a cycle. Rows shift
+// when a seller sorts or inserts while a sync is running, so a write is only
+// safe while that cell still holds what the caller read.
+async function rowStillHolds(sheets, spreadsheetId, range, expected) {
+  const response = await withRetry(() =>
+    sheets.spreadsheets.values.get({ spreadsheetId, range })
+  );
+
+  const actual = String(response.data.values?.[0]?.[0] ?? "").trim();
+  return { ok: actual === String(expected ?? "").trim(), actual };
+}
 
 //update the created product in googl sheets
-export async function updateProductIdInSheet(sheetRow, productId, customSpreadsheetId) {
-  const auth = await getAuthenticatedClient();
-
-  const sheets = google.sheets({
-    version: "v4",
-    auth,
-  });
-
-  const spreadsheetId = customSpreadsheetId || process.env.GOOGLE_SPREADSHEET_ID;
-
-  await sheets.spreadsheets.values.update({
-    spreadsheetId,
-    range: `Products!A${sheetRow}`,
-    valueInputOption: "USER_ENTERED",
-    requestBody: {
-      values: [[productId]],
-    },
-  });
-
-  return {
-    row: sheetRow,
-    productId,
-  };
-}
-
-//stamp the seller's id onto a row the seller typed into their own sheet
-export async function updateSellerIdInSheet(sheetRow, sellerId, customSpreadsheetId) {
-  const auth = await getAuthenticatedClient();
-
-  const sheets = google.sheets({
-    version: "v4",
-    auth,
-  });
-
-  const spreadsheetId = customSpreadsheetId || process.env.GOOGLE_SPREADSHEET_ID;
-
-  await sheets.spreadsheets.values.update({
-    spreadsheetId,
-    range: `Products!B${sheetRow}`,
-    valueInputOption: "USER_ENTERED",
-    requestBody: {
-      values: [[sellerId]],
-    },
-  });
-
-  return {
-    row: sheetRow,
-    sellerId,
-  };
-}
-
-//update desc
-export async function updateProductDescriptionInSheet(
+// `expected.currentId` is column A as the caller read it ("" for a new row).
+export async function updateProductIdInSheet(
   sheetRow,
-  description,
-  customSpreadsheetId
+  productId,
+  customSpreadsheetId,
+  expected = {}
 ) {
   const auth = await getAuthenticatedClient();
 
@@ -732,14 +959,186 @@ export async function updateProductDescriptionInSheet(
 
   const spreadsheetId = customSpreadsheetId || process.env.GOOGLE_SPREADSHEET_ID;
 
-  await sheets.spreadsheets.values.update({
-    spreadsheetId,
-    range: `Products!D${sheetRow}`,
-    valueInputOption: "USER_ENTERED",
-    requestBody: {
-      values: [[description]],
-    },
+  const expectedId = String(expected.currentId ?? "").trim();
+  const check = await rowStillHolds(sheets, spreadsheetId, `Products!A${sheetRow}`, expectedId);
+
+  if (!check.ok) {
+    console.warn(
+      `⚠️ [Google Sheets] Skipped id write on row ${sheetRow}: column A now holds "${check.actual}", not "${expectedId}" — the next cycle will handle it`
+    );
+    return null;
+  }
+
+  await withRetry(() =>
+    sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: `Products!A${sheetRow}`,
+      valueInputOption: "USER_ENTERED",
+      requestBody: {
+        values: [[productId]],
+      },
+    })
+  );
+
+  invalidateProductsCache(spreadsheetId);
+
+  return {
+    row: sheetRow,
+    productId,
+  };
+}
+
+/**
+ * Stamp the seller id (column B) onto many rows in a single batch — one
+ * batchGet verifies every row against column A first, so a row that moved is
+ * skipped and left to the next cycle instead of being written blind.
+ *
+ * @param {Array<{row: number, sellerId: string, productId?: string}>} stamps
+ * @returns {Promise<{updated: number[], skipped: object[]}>}
+ */
+export async function updateSellerIdsInSheet(stamps, customSpreadsheetId) {
+  const list = (stamps || []).filter((stamp) => stamp && stamp.row);
+  if (list.length === 0) return { updated: [], skipped: [] };
+
+  const auth = await getAuthenticatedClient();
+
+  const sheets = google.sheets({
+    version: "v4",
+    auth,
   });
+
+  const spreadsheetId = customSpreadsheetId || process.env.GOOGLE_SPREADSHEET_ID;
+
+  const before = await withRetry(() =>
+    sheets.spreadsheets.values.batchGet({
+      spreadsheetId,
+      ranges: list.map((stamp) => `Products!A${stamp.row}`),
+    })
+  );
+
+  const valueRanges = before.data.valueRanges || [];
+  const keep = [];
+  const skipped = [];
+
+  list.forEach((stamp, index) => {
+    const actual = String(valueRanges[index]?.values?.[0]?.[0] ?? "").trim();
+    const expected = String(stamp.productId ?? "").trim();
+
+    if (actual === expected) keep.push(stamp);
+    else skipped.push({ row: stamp.row, expected, actual });
+  });
+
+  if (keep.length === 0) return { updated: [], skipped };
+
+  await withRetry(() =>
+    sheets.spreadsheets.values.batchUpdate({
+      spreadsheetId,
+      requestBody: {
+        valueInputOption: "USER_ENTERED",
+        data: keep.map((stamp) => ({
+          range: `Products!B${stamp.row}`,
+          values: [[stamp.sellerId]],
+        })),
+      },
+    })
+  );
+
+  invalidateProductsCache(spreadsheetId);
+
+  return { updated: keep.map((stamp) => stamp.row), skipped };
+}
+
+//stamp the seller's id onto a row the seller typed into their own sheet
+// `expected.productId` is column A as the caller read it ("" for a new row).
+export async function updateSellerIdInSheet(
+  sheetRow,
+  sellerId,
+  customSpreadsheetId,
+  expected = {}
+) {
+  const auth = await getAuthenticatedClient();
+
+  const sheets = google.sheets({
+    version: "v4",
+    auth,
+  });
+
+  const spreadsheetId = customSpreadsheetId || process.env.GOOGLE_SPREADSHEET_ID;
+
+  const expectedId = String(expected.productId ?? "").trim();
+  const check = await rowStillHolds(sheets, spreadsheetId, `Products!A${sheetRow}`, expectedId);
+
+  if (!check.ok) {
+    console.warn(
+      `⚠️ [Google Sheets] Skipped seller id write on row ${sheetRow}: column A now holds "${check.actual}", not "${expectedId}" — the next cycle will handle it`
+    );
+    return null;
+  }
+
+  await withRetry(() =>
+    sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: `Products!B${sheetRow}`,
+      valueInputOption: "USER_ENTERED",
+      requestBody: {
+        values: [[sellerId]],
+      },
+    })
+  );
+
+  invalidateProductsCache(spreadsheetId);
+
+  return {
+    row: sheetRow,
+    sellerId,
+  };
+}
+
+//update desc
+// `expected.productName` is column C as the caller read it.
+export async function updateProductDescriptionInSheet(
+  sheetRow,
+  description,
+  customSpreadsheetId,
+  expected = {}
+) {
+  const auth = await getAuthenticatedClient();
+
+  const sheets = google.sheets({
+    version: "v4",
+    auth,
+  });
+
+  const spreadsheetId = customSpreadsheetId || process.env.GOOGLE_SPREADSHEET_ID;
+
+  if (expected.productName !== undefined) {
+    const check = await rowStillHolds(
+      sheets,
+      spreadsheetId,
+      `Products!C${sheetRow}`,
+      expected.productName
+    );
+
+    if (!check.ok) {
+      console.warn(
+        `⚠️ [Google Sheets] Skipped description write on row ${sheetRow}: column C now holds "${check.actual}", not "${expected.productName}" — the next cycle will handle it`
+      );
+      return null;
+    }
+  }
+
+  await withRetry(() =>
+    sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: `Products!D${sheetRow}`,
+      valueInputOption: "USER_ENTERED",
+      requestBody: {
+        values: [[description]],
+      },
+    })
+  );
+
+  invalidateProductsCache(spreadsheetId);
 
   return {
     row: sheetRow,
@@ -760,19 +1159,21 @@ export async function shareSpreadsheetWithSeller(spreadsheetId, sellerEmail) {
     auth,
   });
 
-  const response = await drive.permissions.create({
-    fileId: spreadsheetId,
-    // Drive refuses to share with an address that has no Google account unless
-    // the recipient is notified, and sellers sign up with all kinds of email
-    // addresses — so this must stay on. It also tells the seller their sheet is
-    // ready. Sharing happens once per store, so this is one email at most.
-    sendNotificationEmail: true,
-    requestBody: {
-      role: "writer",
-      type: "user",
-      emailAddress: sellerEmail,
-    },
-  });
+  const response = await withRetry(() =>
+    drive.permissions.create({
+      fileId: spreadsheetId,
+      // Drive refuses to share with an address that has no Google account unless
+      // the recipient is notified, and sellers sign up with all kinds of email
+      // addresses — so this must stay on. It also tells the seller their sheet is
+      // ready. Sharing happens once per store, so this is one email at most.
+      sendNotificationEmail: true,
+      requestBody: {
+        role: "writer",
+        type: "user",
+        emailAddress: sellerEmail,
+      },
+    })
+  );
 
   console.log(
     `✅ [Google Sheets] Shared spreadsheet ${spreadsheetId} with ${sellerEmail} (writer)`
@@ -795,10 +1196,12 @@ export async function revokeSheetAccessExcept(spreadsheetId, keepEmail) {
     auth,
   });
 
-  const { data } = await drive.permissions.list({
-    fileId: spreadsheetId,
-    fields: "permissions(id,type,role,emailAddress)",
-  });
+  const { data } = await withRetry(() =>
+    drive.permissions.list({
+      fileId: spreadsheetId,
+      fields: "permissions(id,type,role,emailAddress)",
+    })
+  );
 
   const keep = String(keepEmail || "").toLowerCase();
 
@@ -812,10 +1215,12 @@ export async function revokeSheetAccessExcept(spreadsheetId, keepEmail) {
 
   for (const permission of stale) {
     try {
-      await drive.permissions.delete({
-        fileId: spreadsheetId,
-        permissionId: permission.id,
-      });
+      await withRetry(() =>
+        drive.permissions.delete({
+          fileId: spreadsheetId,
+          permissionId: permission.id,
+        })
+      );
       revoked.push(permission.emailAddress || permission.type);
     } catch (error) {
       const message = error?.response?.data?.error?.message || error.message;
@@ -843,7 +1248,7 @@ export async function deleteSpreadsheet(spreadsheetId) {
 
   const drive = google.drive({ version: "v3", auth });
 
-  await drive.files.delete({ fileId: spreadsheetId });
+  await withRetry(() => drive.files.delete({ fileId: spreadsheetId }));
 
   console.log(`🗑️ [Google Sheets] Deleted spreadsheet ${spreadsheetId}`);
   return true;
@@ -859,20 +1264,22 @@ export async function createSellerSpreadsheet(shopName, sellerEmail) {
   });
 
   try {
-    const spreadsheet = await sheets.spreadsheets.create({
-      requestBody: {
-        properties: {
-          title: `ShopSphere - ${shopName}`,
-        },
-        sheets: [
-          {
-            properties: {
-              title: "Products",
-            },
+    const spreadsheet = await withRetry(() =>
+      sheets.spreadsheets.create({
+        requestBody: {
+          properties: {
+            title: `ShopSphere - ${shopName}`,
           },
-        ],
-      },
-    });
+          sheets: [
+            {
+              properties: {
+                title: "Products",
+              },
+            },
+          ],
+        },
+      })
+    );
 
     const spreadsheetId = spreadsheet.data.spreadsheetId;
 
@@ -887,12 +1294,13 @@ export async function createSellerSpreadsheet(shopName, sellerEmail) {
     }
 
     // Add the same headers used by the existing ShopSphere system
-    await sheets.spreadsheets.values.update({
-      spreadsheetId,
-      range: "Products!A1:S1",
-      valueInputOption: "RAW",
-      requestBody: {
-        values: [[
+    await withRetry(() =>
+      sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: "Products!A1:S1",
+        valueInputOption: "RAW",
+        requestBody: {
+          values: [[
           "productId",
           "sellerId",
           "productName",
@@ -912,9 +1320,10 @@ export async function createSellerSpreadsheet(shopName, sellerEmail) {
           "status",
           "createdAt",
           "updatedAt",
-        ]],
-      },
-    });
+          ]],
+        },
+      })
+    );
 
     // Create/populate Categories tab and set category dropdown validation on Products!I2:I
     try {
@@ -966,7 +1375,7 @@ export async function testGoogleIdentity() {
     auth
   });
 
-  const response = await oauth2.userinfo.get();
+  const response = await withRetry(() => oauth2.userinfo.get());
 
   console.log("Google account being used:");
   console.log("Email:", response.data.email);
@@ -1006,33 +1415,39 @@ export async function syncCategoriesToSpreadsheet(spreadsheetId) {
   const created = !categoriesTab;
 
   if (created) {
-    await sheets.spreadsheets.batchUpdate({
-      spreadsheetId,
-      requestBody: {
-        requests: [{ addSheet: { properties: { title: SHEET_TABS.categories } } }],
-      },
-    });
+    await withRetry(() =>
+      sheets.spreadsheets.batchUpdate({
+        spreadsheetId,
+        requestBody: {
+          requests: [{ addSheet: { properties: { title: SHEET_TABS.categories } } }],
+        },
+      })
+    );
   }
 
   // 3. Write header row
-  await sheets.spreadsheets.values.update({
-    spreadsheetId,
-    range: `${SHEET_TABS.categories}!A1:B1`,
-    valueInputOption: "RAW",
-    requestBody: { values: [CATEGORY_HEADERS] },
-  });
+  await withRetry(() =>
+    sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: `${SHEET_TABS.categories}!A1:B1`,
+      valueInputOption: "RAW",
+      requestBody: { values: [CATEGORY_HEADERS] },
+    })
+  );
 
   // 4. Populate category data rows (clear old rows first so deleted/inactive categories disappear)
   await clearSheetValues(spreadsheetId, `${SHEET_TABS.categories}!A2:B`);
 
   if (categories.length > 0) {
     const rows = categories.map((cat) => [cat._id.toString(), cat.name]);
-    await sheets.spreadsheets.values.update({
-      spreadsheetId,
-      range: `${SHEET_TABS.categories}!A2:B${rows.length + 1}`,
-      valueInputOption: "RAW",
-      requestBody: { values: rows },
-    });
+    await withRetry(() =>
+      sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: `${SHEET_TABS.categories}!A2:B${rows.length + 1}`,
+        valueInputOption: "RAW",
+        requestBody: { values: rows },
+      })
+    );
   }
 
   // 5. Apply category dropdown data validation to Products!I2:I
@@ -1041,36 +1456,38 @@ export async function syncCategoriesToSpreadsheet(spreadsheetId) {
 
   if (productsTab && productsTab.gid !== undefined) {
     try {
-      await sheets.spreadsheets.batchUpdate({
-        spreadsheetId,
-        requestBody: {
-          requests: [
-            {
-              setDataValidation: {
-                range: {
-                  sheetId: productsTab.gid,
-                  startRowIndex: 1, // Row 2 downwards (0-indexed, excludes row 1 header)
-                  startColumnIndex: 8, // Column I (0-indexed: A=0, B=1, C=2, D=3, E=4, F=5, G=6, H=7, I=8)
-                  endColumnIndex: 9, // Column I
-                },
-                rule: {
-                  condition: {
-                    type: "ONE_OF_RANGE",
-                    values: [
-                      {
-                        userEnteredValue: `='${SHEET_TABS.categories}'!B2:B`,
-                      },
-                    ],
+      await withRetry(() =>
+        sheets.spreadsheets.batchUpdate({
+          spreadsheetId,
+          requestBody: {
+            requests: [
+              {
+                setDataValidation: {
+                  range: {
+                    sheetId: productsTab.gid,
+                    startRowIndex: 1, // Row 2 downwards (0-indexed, excludes row 1 header)
+                    startColumnIndex: 8, // Column I (0-indexed: A=0, B=1, C=2, D=3, E=4, F=5, G=6, H=7, I=8)
+                    endColumnIndex: 9, // Column I
                   },
-                  inputMessage: "Please select a category from the dropdown",
-                  strict: true,
-                  showCustomUi: true,
+                  rule: {
+                    condition: {
+                      type: "ONE_OF_RANGE",
+                      values: [
+                        {
+                          userEnteredValue: `='${SHEET_TABS.categories}'!B2:B`,
+                        },
+                      ],
+                    },
+                    inputMessage: "Please select a category from the dropdown",
+                    strict: true,
+                    showCustomUi: true,
+                  },
                 },
               },
-            },
-          ],
-        },
-      });
+            ],
+          },
+        })
+      );
     } catch (valErr) {
       console.warn(
         `⚠️ [Google Sheets] Could not set data validation on ${spreadsheetId}:`,
