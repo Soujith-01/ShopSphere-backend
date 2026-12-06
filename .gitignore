@@ -1,0 +1,42 @@
+# Freebuff Desktop workspace files
+.freebuff/
+.cloud-attachments/
+
+# Dependencies
+node_modules/
+jspm_packages/
+
+# Build output
+dist/
+dist-ssr/
+build/
+coverage/
+*.local
+
+# Environment files (keep the example templates)
+.env
+.env.*
+!.env.example
+!.env.sample
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Local-only credentials and API scratch files
+Backend/credentials/
+Backend/http/
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
