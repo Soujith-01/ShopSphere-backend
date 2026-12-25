@@ -4,7 +4,8 @@ import {
   getAuthorizationUrl,
   saveToken,
   testSheetsConnection,
-  addProductToSheet
+  addProductToSheet,
+  getSheetsAuthStatus,
 } from "../services/googleSheetsServices.js";
 
 
@@ -29,10 +30,12 @@ function resolveRedirectUri(req) {
 }
 
 // Start Google OAuth
-router.get("/auth", (req, res) => {
+router.get("/auth", async (req, res) => {
   try {
     const redirectUri = resolveRedirectUri(req);
-    const url = getAuthorizationUrl(redirectUri);
+    const url = await getAuthorizationUrl(redirectUri, {
+      forceConsent: req.query.force === "true",
+    });
 
     res.redirect(url);
   } catch (error) {
@@ -41,6 +44,16 @@ router.get("/auth", (req, res) => {
       message: "Failed to generate Google authorization URL",
       error: error.message
     });
+  }
+});
+
+// Check Google Sheets OAuth connection status (safe — never exposes tokens)
+router.get("/status", async (req, res) => {
+  try {
+    const status = await getSheetsAuthStatus();
+    res.json({ success: true, data: status });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
   }
 });
 
@@ -63,35 +76,20 @@ router.get("/callback", async (req, res) => {
     }
 
     const redirectUri = resolveRedirectUri(req);
-    const tokens = await saveToken(code, redirectUri);
+    await saveToken(code, redirectUri);
 
-    console.log("✅ [Google Sheets] New OAuth Token Generated Successfully");
+    console.log("✅ [Google Sheets] New OAuth Token Saved to Persistent Storage");
 
     res.send(`
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 680px; margin: 40px auto; padding: 28px; border: 1px solid #c3e6cb; border-radius: 10px; background: #ffffff; box-shadow: 0 4px 16px rgba(0,0,0,0.06);">
         <h2 style="color: #155724; margin-top: 0; display: flex; align-items: center; gap: 8px;">
           Google Sheets Connected Successfully! ✅
         </h2>
-        <p style="color: #2e7d32; font-size: 15px; margin-bottom: 20px;">
-          Your Google OAuth refresh token has been generated and saved.
+        <p style="color: #2e7d32; font-size: 15px; margin-bottom: 16px;">
+          Your Google OAuth refresh token has been saved securely in MongoDB and will automatically refresh access tokens across Render restarts and deployments.
         </p>
-
-        <div style="background: #fff8e1; border-left: 4px solid #ffb300; padding: 14px 18px; margin: 20px 0; border-radius: 4px; color: #5d4037; font-size: 14px; line-height: 1.5;">
-          <strong style="color: #bf360c;">⚡ Crucial for Render / Cloud Hosting:</strong><br/>
-          Cloud containers (like Render) have <em>ephemeral disk storage</em>, meaning local files are erased on restart or spin-down. To make this token permanent:
-          <ol style="margin: 8px 0 0 16px; padding: 0;">
-            <li>Copy the JSON text from the box below.</li>
-            <li>Go to your <strong>Render Dashboard → ShopSphere-backend → Environment</strong>.</li>
-            <li>Add/update the environment variable: <code>GOOGLE_TOKEN_JSON</code></li>
-            <li>Paste this JSON string as its value and click <strong>Save Changes</strong>.</li>
-          </ol>
-        </div>
-
-        <label style="font-weight: 600; font-size: 13px; color: #374151; display: block; margin-bottom: 6px;">GOOGLE_TOKEN_JSON Value:</label>
-        <textarea readonly onclick="this.select()" style="width: 100%; height: 160px; font-family: 'Courier New', Courier, monospace; font-size: 12px; padding: 12px; border-radius: 6px; border: 1px solid #cbd5e1; box-sizing: border-box; background: #f8fafc; color: #0f172a; resize: vertical;">${JSON.stringify(tokens, null, 2)}</textarea>
-        
         <p style="color: #64748b; font-size: 13px; margin-top: 18px;">
-          Once you have updated Render's environment variables, you can safely close this window.
+          You can safely close this window now.
         </p>
       </div>
     `);

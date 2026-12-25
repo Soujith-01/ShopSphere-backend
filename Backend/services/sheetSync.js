@@ -19,6 +19,7 @@ import {
   getProductsFromSheet,
   getSheetsRetryCount,
   resetSheetsRetryCount,
+  getSheetsAuthStatus,
   updateProductIdInSheet,
   updateSellerIdsInSheet,
   updateProductDescriptionInSheet,
@@ -754,9 +755,30 @@ export async function importProductsFromSheet({ seller, store }) {
  * Run the importer for every store that has a spreadsheet attached.
  * One seller's failure never stops the others.
  */
+function resolvePublicBackendUrl() {
+  return (
+    process.env.BACKEND_URL ||
+    process.env.RENDER_EXTERNAL_URL ||
+    (process.env.GOOGLE_REDIRECT_URI
+      ? process.env.GOOGLE_REDIRECT_URI.replace(/\/api\/google\/callback\/?$/, "")
+      : null) ||
+    `http://localhost:${process.env.PORT || 3000}`
+  ).replace(/\/$/, "");
+}
+
 export async function syncAllStoreSheets() {
   if (mongoose.connection.readyState !== 1) {
     console.warn("[SheetSync] Skipped — MongoDB is not connected");
+    return [];
+  }
+
+  const authStatus = await getSheetsAuthStatus();
+  if (authStatus.status === "reauth_required" && !authStatus.hasRefreshToken) {
+    const baseUrl = resolvePublicBackendUrl();
+    console.error(
+      `❌ [SheetSync] Skipped cycle — Google OAuth re-authentication required (${authStatus.lastError || "missing refresh token"}).`
+    );
+    console.error(`👉 Re-authenticate Google Sheets at: ${baseUrl}/api/google/auth`);
     return [];
   }
 
@@ -812,18 +834,22 @@ export async function syncAllStoreSheets() {
       const message = error?.response?.data?.error?.message || error.message;
       if (
         error?.code === "GOOGLE_REAUTH_REQUIRED" ||
+        error?.code === "GOOGLE_INSUFFICIENT_PERMISSIONS" ||
         message.includes("invalid_grant") ||
         message.includes("Google OAuth authorization required")
       ) {
-        const baseUrl =
-          process.env.BACKEND_URL ||
-          process.env.RENDER_EXTERNAL_URL ||
-          `http://localhost:${process.env.PORT || 3000}`;
+        const baseUrl = resolvePublicBackendUrl();
         console.error(`❌ [SheetSync] ${store.name} failed: Google OAuth token expired or invalid (${message}).`);
-        console.error(`👉 Re-authenticate Google Sheets at: ${baseUrl.replace(/\/$/, "")}/api/google/auth`);
-      } else {
-        console.error(`[SheetSync] ${store.name} failed: ${message}`);
+        console.error(`👉 Re-authenticate Google Sheets at: ${baseUrl}/api/google/auth`);
+        results.push({ store: store.name, storeId: String(store._id), error: message });
+        break; // Global OAuth failure — avoid repeating the same failing auth call for remaining stores
       }
+      if (error?.code === "GOOGLE_INVALID_CREDENTIALS") {
+        console.error(`❌ [SheetSync] ${store.name} failed: ${message}`);
+        results.push({ store: store.name, storeId: String(store._id), error: message });
+        break;
+      }
+      console.error(`[SheetSync] ${store.name} failed: ${message}`);
       results.push({ store: store.name, storeId: String(store._id), error: message });
     }
   }

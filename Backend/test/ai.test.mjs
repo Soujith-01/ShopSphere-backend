@@ -17,6 +17,13 @@ import { fetchImageAsBase64 } from "../services/ai/image.js";
 import { generateQueryEmbedding, shouldRefreshEmbedding } from "../services/ai/embedding.js";
 import { computeInterestScores, EVENT_WEIGHTS } from "../services/ai/recommendations.js";
 import { parseNaturalQuery, simpleParseQuery } from "../services/ai/naturalSearch.js";
+import { cosineSimilarity, extractSearchTokens } from "../services/ai/search.js";
+import {
+  buildRagContext,
+  applyRagRanking,
+  ragSearchProducts,
+} from "../services/ai/ragSearch.js";
+import { shoppingAssistantChat } from "../services/ai/shoppingChat.js";
 
 // ---------------------------------------------------------------------------
 // Fake Gemini client — mocked, no real API calls
@@ -478,4 +485,193 @@ test("simpleParseQuery handles plain queries without prices", () => {
   assert.equal(r.maxPrice, null);
   assert.equal(r.minPrice, null);
   assert.match(r.keywords, /running shoes/);
+});
+
+// ---------------------------------------------------------------------------
+// cosineSimilarity + RAG semantic search
+// ---------------------------------------------------------------------------
+test("cosineSimilarity computes exact similarity and handles invalid vectors", () => {
+  assert.equal(cosineSimilarity([1, 0], [1, 0]), 1);
+  assert.equal(cosineSimilarity([1, 0], [0, 1]), 0);
+  assert.equal(cosineSimilarity([], []), 0);
+  assert.equal(cosineSimilarity([1, 2], [1]), 0);
+});
+
+test("buildRagContext formats retrieved products cleanly", () => {
+  const ctx = buildRagContext([
+    {
+      _id: "p1",
+      name: "AirStride Running Shoes",
+      price: 2499,
+      category: { name: "Footwear" },
+      attributes: [{ name: "color", value: "Blue" }],
+      aiSellingPoints: ["Lightweight mesh"],
+      description: "Great for daily 5K runs.",
+    },
+  ]);
+  assert.match(ctx, /id=p1/);
+  assert.match(ctx, /AirStride Running Shoes/);
+  assert.match(ctx, /₹2499/);
+  assert.match(ctx, /Footwear/);
+});
+
+test("applyRagRanking re-orders by valid IDs and discards hallucinated IDs", () => {
+  const products = [
+    { _id: "p1", name: "Item One" },
+    { _id: "p2", name: "Item Two" },
+    { _id: "p3", name: "Item Three" },
+  ];
+  const ranked = applyRagRanking(products, {
+    matches: [
+      { id: "fake-id", reason: "Hallucinated" },
+      { id: "p2", reason: "Best match for running" },
+      { id: "p1", reason: "Good budget option" },
+    ],
+  });
+  assert.deepEqual(
+    ranked.map((p) => p._id),
+    ["p2", "p1", "p3"]
+  );
+  assert.equal(ranked[0].ragReason, "Best match for running");
+  assert.equal(ranked[2].ragReason, undefined);
+});
+
+test("ragSearchProducts retrieves, augments, and returns grounded RAG summary", async () => {
+  const fakeClient = makeFakeClient({
+    text: JSON.stringify({
+      answer: "We found 2 running shoes starting at ₹1999.",
+      matches: [{ id: "p2", reason: "Cushioned sole for long runs" }],
+    }),
+  });
+  const fakeSearchFn = async () => ({
+    products: [
+      { _id: "p1", name: "Casual Sneakers", price: 1499 },
+      { _id: "p2", name: "Pro Runner", price: 1999 },
+    ],
+    pagination: { page: 1, limit: 12, total: 2, pages: 1 },
+    searchMode: "vector",
+  });
+
+  const res = await ragSearchProducts({
+    query: "shoes for long distance running",
+    deps: { client: fakeClient, searchFn: fakeSearchFn },
+  });
+
+  assert.equal(res.searchMode, "vector");
+  assert.equal(res.rag.answer, "We found 2 running shoes starting at ₹1999.");
+  assert.equal(res.rag.matchedCount, 1);
+  assert.equal(res.products[0]._id, "p2");
+  assert.equal(res.products[0].ragReason, "Cushioned sole for long runs");
+});
+
+test("ragSearchProducts degrades gracefully when generation fails", async () => {
+  const fakeClient = makeFakeClient({
+    textError: new AIError("Quota exceeded", "AI_API_ERROR"),
+  });
+  const fakeSearchFn = async () => ({
+    products: [{ _id: "p1", name: "Casual Sneakers", price: 1499 }],
+    pagination: { page: 1, limit: 12, total: 1, pages: 1 },
+    searchMode: "keyword",
+  });
+
+  const res = await ragSearchProducts({
+    query: "sneakers",
+    deps: { client: fakeClient, searchFn: fakeSearchFn },
+  });
+
+  assert.equal(res.searchMode, "keyword");
+  assert.equal(res.rag, null);
+  assert.equal(res.products.length, 1);
+});
+
+test("ragSearchProducts skips generation when no products are retrieved", async () => {
+  const fakeSearchFn = async () => ({
+    products: [],
+    pagination: { page: 1, limit: 12, total: 0, pages: 0 },
+    searchMode: "keyword",
+  });
+  const res = await ragSearchProducts({
+    query: "nonexistent product xyz",
+    deps: { searchFn: fakeSearchFn },
+  });
+  assert.equal(res.products.length, 0);
+  assert.equal(res.rag, null);
+});
+
+// ---------------------------------------------------------------------------
+// shoppingAssistantChat (Multi-turn RAG)
+// ---------------------------------------------------------------------------
+test("shoppingAssistantChat parses intent, retrieves products, and returns grounded reply", async () => {
+  const fakeClient = makeFakeClient({
+    text: JSON.stringify({
+      reply: "I recommend the Pro Runner at ₹1999 for daily jogging.",
+      matches: [{ id: "p2", reason: "Great cushioning under ₹2000" }],
+    }),
+  });
+  const fakeParseFn = async () => ({
+    keywords: "running shoes",
+    maxPrice: 2500,
+    features: [],
+  });
+  const fakeSearchFn = async ({ filters }) => {
+    assert.equal(filters.maxPrice, 2500);
+    return {
+      products: [
+        { _id: "p1", name: "Casual Sneakers", price: 1499 },
+        { _id: "p2", name: "Pro Runner", price: 1999 },
+      ],
+      searchMode: "vector",
+    };
+  };
+
+  const res = await shoppingAssistantChat({
+    message: "running shoes under 2500",
+    history: [{ role: "user", content: "hi" }],
+    deps: { client: fakeClient, parseFn: fakeParseFn, searchFn: fakeSearchFn },
+  });
+
+  assert.match(res.reply, /Pro Runner/);
+  assert.equal(res.products[0]._id, "p2");
+  assert.equal(res.products[0].ragReason, "Great cushioning under ₹2000");
+});
+
+test("shoppingAssistantChat rejects empty message", async () => {
+  await assert.rejects(
+    () => shoppingAssistantChat({ message: "   " }),
+    (err) => err instanceof AIError
+  );
+});
+
+test("extractSearchTokens strips filler words and expands e-commerce synonyms", () => {
+  const tokens = extractSearchTokens("budget friendly phone");
+  assert.ok(!tokens.includes("budget"));
+  assert.ok(!tokens.includes("friendly"));
+  assert.ok(tokens.includes("phone"));
+  assert.ok(tokens.includes("mobile"));
+  assert.ok(tokens.includes("smartphone"));
+});
+
+test("simpleParseQuery detects budget-friendly intent as price_asc", () => {
+  const r = simpleParseQuery("budget friendly phone");
+  assert.equal(r.sort, "price_asc");
+  assert.equal(r.keywords, "phone");
+});
+
+test("shoppingAssistantChat degrades gracefully when generation fails", async () => {
+  const fakeClient = makeFakeClient({
+    textError: new AIError("Busy", "AI_API_ERROR"),
+  });
+  const res = await shoppingAssistantChat({
+    message: "headphones",
+    deps: {
+      client: fakeClient,
+      parseFn: async () => ({ keywords: "headphones" }),
+      searchFn: async () => ({
+        products: [{ _id: "p1", name: "Bass Headphones", price: 1999 }],
+        searchMode: "keyword",
+      }),
+    },
+  });
+  assert.equal(res.products.length, 1);
+  assert.match(res.reply, /matching products/);
 });

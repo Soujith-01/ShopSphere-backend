@@ -1,5 +1,8 @@
+import crypto from "crypto";
 import Product from "../../models/Product.js";
 import Variant from "../../models/Variant.js";
+// Register the Category model so population works in scripts too.
+import "../../models/Category.js";
 import { generateEmbedding, AIError } from "../../config/gemini.js";
 import { normalizeAIProductFields, buildProductEmbeddingText } from "./productText.js";
 
@@ -17,8 +20,15 @@ export async function generateQueryEmbedding(query, deps = {}) {
 // ---------------------------------------------------------------------------
 // Product embeddings
 // ---------------------------------------------------------------------------
-// Loads the product (with variants) and embeds its full searchable text.
-export async function generateProductEmbedding(productOrId, deps = {}) {
+// Stable fingerprint of a product's embedding text.
+export function fingerprintEmbeddingText(text) {
+  return crypto.createHash("sha256").update(String(text)).digest("hex");
+}
+
+// Load the product (with variants) and build its canonical embedding text
+// plus the fingerprint of that text. Shared by the live refresh and the
+// backfill script so both always use the same text.
+export async function prepareProductEmbedding(productOrId) {
   const product =
     typeof productOrId === "object"
       ? productOrId
@@ -43,6 +53,12 @@ export async function generateProductEmbedding(productOrId, deps = {}) {
     throw new AIError("Product has no searchable text", "AI_INVALID_RESPONSE");
   }
 
+  return { product, text, hash: fingerprintEmbeddingText(text) };
+}
+
+// Embeds the product's full searchable text and returns the vector.
+export async function generateProductEmbedding(productOrId, deps = {}) {
+  const { text } = await prepareProductEmbedding(productOrId);
   return generateEmbedding({ text, deps });
 }
 
@@ -69,15 +85,16 @@ export function shouldRefreshEmbedding(modifiedPaths = []) {
   );
 }
 
-// Regenerate + persist a product's embedding.
+// Regenerate + persist a product's embedding and text fingerprint.
 // silent=true (default) swallows failures so AI issues never break the request.
 export async function refreshProductEmbedding(productId, { silent = true } = {}) {
   const run = async () => {
-    const product = await Product.findById(productId).populate("category", "name");
-    if (!product) return;
-    const embedding = await generateProductEmbedding(product);
-    product.aiEmbedding = embedding;
-    await product.save({ validateModifiedOnly: true });
+    const { product, text, hash } = await prepareProductEmbedding(productId);
+    const embedding = await generateEmbedding({ text });
+    await Product.updateOne(
+      { _id: product._id },
+      { $set: { aiEmbedding: embedding, aiEmbeddingHash: hash } }
+    );
     return product;
   };
 

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { getProducts, getCategories, getWishlist, toggleWishlist, getSearchSuggestions } from '../../api.js'
+import { getProducts, getCategories, getWishlist, toggleWishlist, getSearchSuggestions, semanticSearchProducts, getRecommendations, recordAIEvent } from '../../api.js'
 import ProductCard from './ProductCard.jsx'
 import ProductModal from './ProductModal.jsx'
+import ShoppingAssistantDrawer from './ShoppingAssistantDrawer.jsx'
 import Loading from '../Loading.jsx'
 import { useToast } from '../../toast.js'
 
@@ -38,11 +39,15 @@ export default function ProductsView({ token, user, onCartChanged }) {
 
   const [search, setSearch] = useState('')
   const [appliedSearch, setAppliedSearch] = useState('')
+  const [ragInfo, setRagInfo] = useState(null)
   const [category, setCategory] = useState('')
   const [sort, setSort] = useState('newest')
   const [page, setPage] = useState(1)
 
   const [modalProduct, setModalProduct] = useState(null)
+  const [assistantOpen, setAssistantOpen] = useState(false)
+  const [recommendations, setRecommendations] = useState([])
+  const [recSource, setRecSource] = useState('popular')
 
   // Search autocomplete — updates on every keystroke. Suggestions come from
   // the catalog (instant DB prefix match, enriched with fast AI phrases),
@@ -193,19 +198,45 @@ export default function ProductsView({ token, user, onCartChanged }) {
       .catch(() => {})
   }, [token])
 
+  // Personalized recommendations (behavior-based with popular fallback)
+  useEffect(() => {
+    if (!token) {
+      setRecommendations([])
+      return
+    }
+    getRecommendations(token, { limit: 4 })
+      .then((res) => {
+        setRecommendations(res.data || [])
+        setRecSource(res.source || 'popular')
+      })
+      .catch(() => setRecommendations([]))
+  }, [token])
+
   const loadProducts = useCallback(async () => {
     setLoading(true)
     setError('')
     try {
-      const res = await getProducts(token, {
-        search: appliedSearch,
-        category: category || undefined,
-        sort,
-        page,
-        limit: 12,
-      })
+      const res = appliedSearch
+        ? await semanticSearchProducts({
+            q: appliedSearch,
+            category: category || undefined,
+            page,
+            limit: 12,
+            rag: true,
+          })
+        : await getProducts(token, {
+            category: category || undefined,
+            sort,
+            page,
+            limit: 12,
+          })
       setProducts(res.data || [])
       setPagination(res.pagination || null)
+      setRagInfo(
+        appliedSearch
+          ? { answer: res.rag?.answer || null, searchMode: res.searchMode || 'keyword' }
+          : null
+      )
     } catch (err) {
       setError(err.message)
     } finally {
@@ -221,13 +252,36 @@ export default function ProductsView({ token, user, onCartChanged }) {
     const res = await toggleWishlist(token, productId)
     setWishlistIds((prev) => {
       const next = new Set(prev)
-      if (res.data?.action === 'added') next.add(productId)
-      else next.delete(productId)
+      if (res.data?.action === 'added') {
+        next.add(productId)
+        if (token) recordAIEvent(token, { productId, eventType: 'WISHLIST' }).catch(() => {})
+      } else {
+        next.delete(productId)
+      }
       return next
     })
   }
 
+  const openProductModal = (product) => {
+    setModalProduct(product)
+    if (token && product?._id) {
+      recordAIEvent(token, { productId: product._id, eventType: 'VIEW' }).catch(() => {})
+    }
+  }
+
   const categoryOptions = flattenCategories(categories)
+
+  const showRecommendations =
+    !loading &&
+    !appliedSearch &&
+    !category &&
+    page === 1 &&
+    recSource === 'behavior' &&
+    recommendations.length > 0
+  const recIds = new Set(showRecommendations ? recommendations.map((p) => p._id) : [])
+  const displayedProducts = showRecommendations
+    ? products.filter((p) => !recIds.has(p._id))
+    : products
 
   const queryTrimmed = search.trim().toLowerCase()
   const matchingRecent = queryTrimmed
@@ -385,6 +439,14 @@ export default function ProductsView({ token, user, onCartChanged }) {
         <select className="select" value={sort} onChange={(e) => { setSort(e.target.value); setPage(1) }}>
           {SORTS.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
         </select>
+
+        <button
+          type="button"
+          className="btn btn-sm btn-secondary"
+          onClick={() => setAssistantOpen((o) => !o)}
+        >
+          ✨ Ask AI
+        </button>
       </div>
 
       {loading && <Loading label="Loading products…" />}
@@ -403,17 +465,51 @@ export default function ProductsView({ token, user, onCartChanged }) {
         </div>
       )}
 
-      {!loading && products.length > 0 && (
+      {!loading && appliedSearch && ragInfo?.answer && (
+        <div className="rag-summary-banner" role="status">
+          <div className="rag-summary-head">
+            <span className="rag-badge">✨ AI Semantic Search</span>
+            <span className="rag-mode-chip">
+              {ragInfo.searchMode === 'keyword' ? 'Keyword fallback' : 'Vector match'}
+            </span>
+          </div>
+          <p className="rag-summary-text">{ragInfo.answer}</p>
+        </div>
+      )}
+
+      {showRecommendations && (
+        <section className="recommendations-section" aria-label="Recommended for you">
+          <div className="recommendations-head">
+            <h3>Recommended for you</h3>
+            <span className="rag-mode-chip">✨ Personalized</span>
+          </div>
+          <div className="product-grid">
+            {recommendations.map((p) => (
+              <ProductCard
+                key={`rec-${p._id}`}
+                product={p}
+                token={token}
+                isWishlisted={wishlistIds.has(p._id)}
+                onToggleWishlist={handleToggleWishlist}
+                onOpen={openProductModal}
+                onCartChanged={onCartChanged}
+              />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {!loading && displayedProducts.length > 0 && (
         <>
           <div className="product-grid">
-            {products.map((p) => (
+            {displayedProducts.map((p) => (
               <ProductCard
                 key={p._id}
                 product={p}
                 token={token}
                 isWishlisted={wishlistIds.has(p._id)}
                 onToggleWishlist={handleToggleWishlist}
-                onOpen={setModalProduct}
+                onOpen={openProductModal}
                 onCartChanged={onCartChanged}
               />
             ))}
@@ -452,6 +548,13 @@ export default function ProductsView({ token, user, onCartChanged }) {
           onCartChanged={onCartChanged}
         />
       )}
+
+      <ShoppingAssistantDrawer
+        open={assistantOpen}
+        onClose={() => setAssistantOpen(false)}
+        category={category}
+        onSelectProduct={openProductModal}
+      />
     </div>
   )
 }
