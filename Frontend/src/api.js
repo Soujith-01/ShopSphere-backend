@@ -308,6 +308,8 @@ export const generateDescriptionAI = (token, body) =>
   request('/ai/product-description', { method: 'POST', body, token })
 export const chatDescriptionAI = (token, body) =>
   request('/ai/product-description/chat', { method: 'POST', body, token })
+export const sellerProductBotAI = (token, body) =>
+  request('/ai/seller/product-bot', { method: 'POST', body, token })
 
 // ─── AI: search autocomplete & RAG semantic search (Gemini-backed) ───
 export const getSearchSuggestions = (q, limit = 6) =>
@@ -320,6 +322,14 @@ export const getRecommendations = (token, params = {}) =>
   request(`/ai/recommendations${buildQuery(params)}`, { token })
 export const recordAIEvent = (token, body) =>
   request('/ai/events', { method: 'POST', body, token })
+export const getReviewSummary = (productId) =>
+  request(`/ai/review-summary/${productId}`)
+export const visualSearchProducts = (file, { category, page = 1, limit = 12 } = {}) => {
+  const formData = new FormData()
+  formData.append('image', file)
+  if (category) formData.append('category', category)
+  return requestFormData(`/ai/visual-search${buildQuery({ page, limit })}`, formData)
+}
 
 // ─── Customer: reviews (protected) ────────────────────────────────
 export const getMyReview = (token, productId) =>

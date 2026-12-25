@@ -15,6 +15,7 @@ import Variant from "../models/Variant.js";
 import Category from "../models/Category.js";
 import { generateSlug } from "../utils/helpers.js";
 import { generateProductDescription } from "./ai/description.js";
+import { refreshProductEmbedding } from "./ai/embedding.js";
 import {
   getProductsFromSheet,
   getSheetsRetryCount,
@@ -563,6 +564,7 @@ export async function importProductsFromSheet({ seller, store }) {
           }
 
           if (edits.changedFields.length || edits.variantChanges.length) {
+            refreshProductEmbedding(existingProduct._id);
             updated.push({
               row: row.sheetRow,
               productId: row.productId,
@@ -737,6 +739,8 @@ export async function importProductsFromSheet({ seller, store }) {
         [],
         hashSheetRow({ ...row, description: finalDescription })
       );
+
+      refreshProductEmbedding(product._id);
 
       imported.push({
         row: row.sheetRow,

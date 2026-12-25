@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import {
   getProductBySlug, addToCart, getProductReviews, createReview, getOrders,
-  getMyReview, updateReview, getProductQA,
+  getMyReview, updateReview, getProductQA, getReviewSummary,
 } from '../../api.js'
 import { formatINR, productImageUrl, formatDate, getDiscountLabel } from '../../format.js'
 import { useToast } from '../../toast.js'
@@ -18,6 +18,7 @@ export default function ProductModal({ product, token, user, onClose, onCartChan
   const [busy, setBusy] = useState(false)
   const [reviews, setReviews] = useState(null) // null = loading
   const [reviewsReload, setReviewsReload] = useState(0)
+  const [aiReviewSummary, setAiReviewSummary] = useState(null)
   const [detailReload, setDetailReload] = useState(0)
   const [reviewOpen, setReviewOpen] = useState(false)
   const [chatOpen, setChatOpen] = useState(false)
@@ -60,6 +61,19 @@ export default function ProductModal({ product, token, user, onClose, onCartChan
     return () => { cancelled = true }
   }, [productId, token, reviewsReload])
 
+  // Load AI review summary when there are at least 2 reviews
+  useEffect(() => {
+    let cancelled = false
+    if (!reviews || reviews.length < 2) {
+      setAiReviewSummary(null)
+      return () => {}
+    }
+    getReviewSummary(productId)
+      .then((res) => { if (!cancelled) setAiReviewSummary(res.data || null) })
+      .catch(() => { if (!cancelled) setAiReviewSummary(null) })
+    return () => { cancelled = true }
+  }, [productId, reviews])
+
   // Load the public Q&A thread for this product (and refresh after the user
   // asks a question).
   useEffect(() => {
@@ -93,6 +107,19 @@ export default function ProductModal({ product, token, user, onClose, onCartChan
     })
     return () => { cancelled = true }
   }, [productId, token, reviewsReload])
+
+  // Load AI review summary when there are at least 2 reviews
+  useEffect(() => {
+    let cancelled = false
+    if (!reviews || reviews.length < 2) {
+      setAiReviewSummary(null)
+      return () => {}
+    }
+    getReviewSummary(productId)
+      .then((res) => { if (!cancelled) setAiReviewSummary(res.data || null) })
+      .catch(() => { if (!cancelled) setAiReviewSummary(null) })
+    return () => { cancelled = true }
+  }, [productId, reviews])
 
   if (!detail) {
     return (
@@ -283,6 +310,36 @@ export default function ProductModal({ product, token, user, onClose, onCartChan
               <span className="muted small">You can rate after your order is delivered.</span>
             )}
           </div>
+
+          {aiReviewSummary?.summary && (
+            <div className="review-ai-summary">
+              <div className="review-ai-head">
+                <span className="rag-badge">✨ AI Review Summary</span>
+                <span className="muted small">Based on {aiReviewSummary.reviewCount} reviews</span>
+              </div>
+              <p className="review-ai-text">{aiReviewSummary.summary}</p>
+              {(aiReviewSummary.pros?.length > 0 || aiReviewSummary.cons?.length > 0) && (
+                <div className="review-ai-cols">
+                  {aiReviewSummary.pros?.length > 0 && (
+                    <div>
+                      <strong className="review-pros-title">Pros</strong>
+                      <ul className="review-ai-list">
+                        {aiReviewSummary.pros.map((p, i) => <li key={i}>+ {p}</li>)}
+                      </ul>
+                    </div>
+                  )}
+                  {aiReviewSummary.cons?.length > 0 && (
+                    <div>
+                      <strong className="review-cons-title">Cons</strong>
+                      <ul className="review-ai-list">
+                        {aiReviewSummary.cons.map((c, i) => <li key={i}>− {c}</li>)}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {reviews === null ? (
             <p className="muted small">Loading reviews…</p>

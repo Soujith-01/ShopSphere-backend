@@ -218,7 +218,7 @@ const generateContentWithRetry = async ({ buildRequest, deps }) => {
 // Structured JSON generation (product description + selling points)
 // Accepts either a plain text `prompt` or multimodal `parts` (image + text).
 // ---------------------------------------------------------------------------
-export async function generateStructuredJSON({ prompt, parts, schema, deps = {} }) {
+export async function generateStructuredJSON({ prompt, parts, schema, deps = {}, maxOutputTokens = 1024 }) {
   const contents = toContents(parts) || prompt;
 
   let response;
@@ -232,7 +232,7 @@ export async function generateStructuredJSON({ prompt, parts, schema, deps = {} 
           responseMimeType: "application/json",
           responseSchema: schema,
           temperature: 0.4,
-          maxOutputTokens: 1024,
+          maxOutputTokens,
         },
       }),
     });

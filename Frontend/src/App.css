@@ -629,6 +629,56 @@
   color: var(--text-h);
 }
 
+.review-ai-summary {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  margin: 12px 0;
+}
+
+.review-ai-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.review-ai-text {
+  margin: 0 0 8px;
+  font-size: 0.9rem;
+  line-height: 1.45;
+  color: var(--text-h);
+}
+
+.review-ai-cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+}
+
+.review-pros-title {
+  font-size: 0.8rem;
+  color: #16a34a;
+}
+
+.review-cons-title {
+  font-size: 0.8rem;
+  color: #dc2626;
+}
+
+.review-ai-list {
+  margin: 4px 0 0;
+  padding-left: 0;
+  list-style: none;
+  font-size: 0.84rem;
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
 /* ── AI Shopping Assistant Drawer ─────────────────────────── */
 .ai-drawer {
   position: fixed;

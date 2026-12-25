@@ -24,6 +24,14 @@ import {
   ragSearchProducts,
 } from "../services/ai/ragSearch.js";
 import { shoppingAssistantChat } from "../services/ai/shoppingChat.js";
+import { summarizeProductReviews } from "../services/ai/reviewSummary.js";
+import { visualSearchByImage } from "../services/ai/visualSearch.js";
+import {
+  createProductFromBot,
+  resolveCategoryFromList,
+  simpleParseSellerProduct,
+  inferCategoryForProduct,
+} from "../services/ai/sellerProductBot.js";
 
 // ---------------------------------------------------------------------------
 // Fake Gemini client — mocked, no real API calls
@@ -674,4 +682,223 @@ test("shoppingAssistantChat degrades gracefully when generation fails", async ()
   });
   assert.equal(res.products.length, 1);
   assert.match(res.reply, /matching products/);
+});
+
+// ---------------------------------------------------------------------------
+// summarizeProductReviews
+// ---------------------------------------------------------------------------
+test("summarizeProductReviews returns summary, pros, and cons from reviews", async () => {
+  const fakeClient = makeFakeClient({
+    text: JSON.stringify({
+      summary: "Customers love the sound quality and battery life, though the case feels light.",
+      pros: ["Clear sound", "Long battery life"],
+      cons: ["Light plastic case"],
+    }),
+  });
+  const res = await summarizeProductReviews({
+    productId: "prod-1",
+    deps: {
+      client: fakeClient,
+      fetchReviewsFn: async () => [
+        { rating: 5, title: "Awesome", comment: "Clear sound and long battery life!" },
+        { rating: 4, title: "Good", comment: "Great audio, though the case feels a bit light." },
+      ],
+    },
+  });
+
+  assert.equal(res.reviewCount, 2);
+  assert.match(res.summary, /sound quality/);
+  assert.deepEqual(res.pros, ["Clear sound", "Long battery life"]);
+  assert.deepEqual(res.cons, ["Light plastic case"]);
+});
+
+test("summarizeProductReviews skips generation when fewer than 2 reviews exist", async () => {
+  const res = await summarizeProductReviews({
+    productId: "prod-2",
+    deps: {
+      fetchReviewsFn: async () => [{ rating: 5, comment: "Nice!" }],
+    },
+  });
+  assert.equal(res.summary, null);
+  assert.equal(res.reviewCount, 1);
+});
+
+// ---------------------------------------------------------------------------
+// visualSearchByImage
+// ---------------------------------------------------------------------------
+test("visualSearchByImage identifies product from image and runs RAG search", async () => {
+  const fakeClient = makeFakeClient({
+    text: JSON.stringify({
+      query: "white running shoes",
+      categoryHint: "Shoes",
+      keywords: ["white", "running", "mesh"],
+    }),
+  });
+  let receivedQuery = null;
+  const fakeRagFn = async ({ query }) => {
+    receivedQuery = query;
+    return {
+      products: [{ _id: "p1", name: "White Runner", price: 2499 }],
+      pagination: { page: 1, limit: 12, total: 1, pages: 1 },
+      searchMode: "vector",
+      rag: { answer: "Found 1 matching white running shoe.", matchedCount: 1 },
+    };
+  };
+
+  const res = await visualSearchByImage({
+    imageBuffer: Buffer.from("fake-image-bytes"),
+    mimeType: "image/jpeg",
+    deps: { client: fakeClient, ragSearchFn: fakeRagFn },
+  });
+
+  assert.equal(receivedQuery, "white running shoes");
+  assert.equal(res.detected.query, "white running shoes");
+  assert.equal(res.products.length, 1);
+});
+
+test("visualSearchByImage rejects missing or empty image buffer", async () => {
+  await assert.rejects(
+    () => visualSearchByImage({ imageBuffer: Buffer.alloc(0) }),
+    (err) => err instanceof AIError
+  );
+});
+
+// ---------------------------------------------------------------------------
+// sellerProductBot
+// ---------------------------------------------------------------------------
+test("resolveCategoryFromList matches exact and partial category names", () => {
+  const cats = [
+    { _id: "c1", name: "Audio & Headphones", slug: "audio-headphones" },
+    { _id: "c2", name: "Mobiles & Tablets", slug: "mobiles-tablets" },
+  ];
+  assert.equal(resolveCategoryFromList("Audio & Headphones", cats)._id, "c1");
+  assert.equal(resolveCategoryFromList("headphones", cats)._id, "c1");
+  assert.equal(resolveCategoryFromList("Furniture", cats), null);
+});
+
+test("createProductFromBot creates an active product when all details are provided", async () => {
+  const fakeClient = makeFakeClient({
+    text: JSON.stringify({
+      ready: true,
+      reply: "Added Wireless Mouse under Electronics!",
+      product: {
+        name: "Wireless Mouse",
+        price: 799,
+        stock: 20,
+        categoryName: "Electronics",
+        description: "Compact wireless mouse.",
+        brand: "Logitech",
+        tags: ["mouse", "wireless"],
+      },
+    }),
+  });
+  let createdDoc = null;
+  const res = await createProductFromBot({
+    sellerId: "seller-1",
+    message: "Add Wireless Mouse for ₹799, 20 in stock, under Electronics",
+    deps: {
+      client: fakeClient,
+      findStoreFn: async () => ({ _id: "store-1" }),
+      fetchCategoriesFn: async () => [{ _id: "cat-1", name: "Electronics", slug: "electronics" }],
+      createProductFn: async (doc) => {
+        createdDoc = { _id: "prod-99", ...doc };
+        return createdDoc;
+      },
+    },
+  });
+
+  assert.equal(res.created, true);
+  assert.equal(createdDoc.status, "active");
+  assert.equal(createdDoc.price, 799);
+  assert.equal(createdDoc.stock, 20);
+  assert.equal(createdDoc.category, "cat-1");
+});
+
+test("createProductFromBot asks for missing details when ready is false", async () => {
+  const fakeClient = makeFakeClient({
+    text: JSON.stringify({
+      ready: false,
+      reply: "What is the price and stock quantity for Wireless Mouse?",
+      product: { name: "Wireless Mouse" },
+    }),
+  });
+  const res = await createProductFromBot({
+    sellerId: "seller-1",
+    message: "Add Wireless Mouse",
+    deps: {
+      client: fakeClient,
+      findStoreFn: async () => ({ _id: "store-1" }),
+      fetchCategoriesFn: async () => [{ _id: "cat-1", name: "Electronics", slug: "electronics" }],
+    },
+  });
+
+  assert.equal(res.created, false);
+  assert.match(res.reply, /price and stock/i);
+});
+
+test("simpleParseSellerProduct parses starter prompt and createProductFromBot falls back on invalid JSON", async () => {
+  const cats = [{ _id: "cat-audio", name: "Audio & Headphones", slug: "audio-headphones" }];
+  const parsed = simpleParseSellerProduct(
+    "Add Boat Rockerz 255 Bluetooth Earphones for ₹1299, 25 in stock, under Audio & Headphones",
+    cats
+  );
+  assert.equal(parsed.ready, true);
+  assert.equal(parsed.product.name, "Boat Rockerz 255 Bluetooth Earphones");
+  assert.equal(parsed.product.price, 1299);
+  assert.equal(parsed.product.stock, 25);
+
+  const brokenClient = makeFakeClient({ text: '{ "ready": true, "reply": "truncated' });
+  const res = await createProductFromBot({
+    sellerId: "seller-1",
+    message: "Add Boat Rockerz 255 Bluetooth Earphones for ₹1299, 25 in stock, under Audio & Headphones",
+    deps: {
+      client: brokenClient,
+      findStoreFn: async () => ({ _id: "store-1" }),
+      fetchCategoriesFn: async () => cats,
+      createProductFn: async (doc) => ({ _id: "prod-100", ...doc }),
+    },
+  });
+  assert.equal(res.created, true);
+  assert.match(res.reply, /This product has been added/);
+  assert.match(res.reply, /Boat Rockerz 255 Bluetooth Earphones/);
+  assert.match(res.reply, /1,299/);
+});
+
+test("inferCategoryForProduct selects the respective category when categoryName is empty or unmatched", async () => {
+  const cats = [
+    { _id: "c-elec", name: "Electronics", slug: "electronics" },
+    { _id: "c-audio", name: "Audio & Headphones", slug: "audio-headphones" },
+    { _id: "c-mob", name: "Mobiles & Tablets", slug: "mobiles-tablets" },
+  ];
+
+  const inferred = inferCategoryForProduct(
+    { name: "Boat Rockerz 255 Bluetooth Earphones", categoryName: "" },
+    cats
+  );
+  assert.equal(inferred._id, "c-audio");
+
+  const fakeClient = makeFakeClient({
+    text: JSON.stringify({
+      ready: true,
+      reply: "Adding product.",
+      product: {
+        name: "Redmi Note 13 Smartphone",
+        price: 14999,
+        stock: 10,
+        categoryName: "Unknown Category",
+      },
+    }),
+  });
+  const res = await createProductFromBot({
+    sellerId: "seller-1",
+    message: "Add Redmi Note 13 Smartphone for ₹14999, 10 in stock",
+    deps: {
+      client: fakeClient,
+      findStoreFn: async () => ({ _id: "store-1" }),
+      fetchCategoriesFn: async () => cats,
+      createProductFn: async (doc) => ({ _id: "prod-101", ...doc }),
+    },
+  });
+  assert.equal(res.created, true);
+  assert.equal(res.categoryName, "Mobiles & Tablets");
 });

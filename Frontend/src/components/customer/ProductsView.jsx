@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { getProducts, getCategories, getWishlist, toggleWishlist, getSearchSuggestions, semanticSearchProducts, getRecommendations, recordAIEvent } from '../../api.js'
+import { Camera } from 'lucide-react'
+import { getProducts, getCategories, getWishlist, toggleWishlist, getSearchSuggestions, semanticSearchProducts, getRecommendations, recordAIEvent, visualSearchProducts } from '../../api.js'
 import ProductCard from './ProductCard.jsx'
 import ProductModal from './ProductModal.jsx'
 import ShoppingAssistantDrawer from './ShoppingAssistantDrawer.jsx'
@@ -60,6 +61,8 @@ export default function ProductsView({ token, user, onCartChanged }) {
   const suggestTimer = useRef(null)
   const latestQuery = useRef('')
   const searchContainerRef = useRef(null)
+  const imageInputRef = useRef(null)
+  const [visualSearching, setVisualSearching] = useState(false)
 
   const storageKey = `shopsphere_recent_searches_${user?._id || user?.id || 'guest'}`
 
@@ -184,6 +187,38 @@ export default function ProductsView({ token, user, onCartChanged }) {
   const submitSearch = (e) => {
     e.preventDefault()
     applySearchQuery(search)
+  }
+
+  const handleVisualSearch = async (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+
+    setVisualSearching(true)
+    setLoading(true)
+    setError('')
+    try {
+      const res = await visualSearchProducts(file, {
+        category: category || undefined,
+        page: 1,
+        limit: 12,
+      })
+      const detectedQuery = res.detected?.query || ''
+      setSearch(detectedQuery)
+      setAppliedSearch(detectedQuery)
+      setPage(1)
+      setProducts(res.data || [])
+      setPagination(res.pagination || null)
+      setRagInfo({
+        answer: res.rag?.answer || (detectedQuery ? `Visual match for "${detectedQuery}"` : null),
+        searchMode: res.searchMode || 'keyword',
+      })
+    } catch (err) {
+      setError(err.message || 'Visual search failed')
+    } finally {
+      setVisualSearching(false)
+      setLoading(false)
+    }
   }
 
   // Category tree
@@ -331,6 +366,23 @@ export default function ProductsView({ token, user, onCartChanged }) {
             onFocus={() => setSuggestOpen(true)}
             autoComplete="off"
           />
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            style={{ display: 'none' }}
+            onChange={handleVisualSearch}
+          />
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            title="Search by photo"
+            aria-label="Search products by image"
+            disabled={visualSearching}
+            onClick={() => imageInputRef.current?.click()}
+          >
+            <Camera size={15} />
+          </button>
           <button type="submit" className="btn btn-primary btn-sm">Search</button>
 
           {suggestOpen && hasDropdownContent && (

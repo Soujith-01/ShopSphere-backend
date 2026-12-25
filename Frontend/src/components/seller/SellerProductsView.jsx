@@ -9,6 +9,7 @@ import {
   generateDescriptionAI, chatDescriptionAI,
 } from '../../api.js'
 import ImageEditorPicker from './ImageEditorPicker.jsx'
+import SellerProductBotModal from './SellerProductBotModal.jsx'
 import { downscaleImageFile } from '../../imageResize.js'
 import { useToast } from '../../toast.js'
 import { formatINR, formatDate, PRODUCT_STATUS_LABELS, productStatusFlavor, productImageUrl, getDiscountLabel } from '../../format.js'
@@ -29,6 +30,7 @@ export default function SellerProductsView({ token, store }) {
   const [page, setPage] = useState(1)
   const [refresh, setRefresh] = useState(0)
   const [editing, setEditing] = useState(null) // product id or 'new'
+  const [botOpen, setBotOpen] = useState(false)
   const [reviewsFor, setReviewsFor] = useState(null)
   const [restockItem, setRestockItem] = useState(null)
   const [syncing, setSyncing] = useState(false)
@@ -129,6 +131,9 @@ export default function SellerProductsView({ token, store }) {
         </form>
         <button type="button" className="btn btn-primary btn-sm" onClick={() => setEditing('new')}>
           + New product
+        </button>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setBotOpen(true)}>
+          ✨ Add via AI Bot
         </button>
         {spreadsheetUrl ? (
           <a
@@ -280,6 +285,14 @@ export default function SellerProductsView({ token, store }) {
             setRestockItem(null)
             setRefresh((r) => r + 1)
           }}
+        />
+      )}
+
+      {botOpen && (
+        <SellerProductBotModal
+          token={token}
+          onClose={() => setBotOpen(false)}
+          onCreated={() => setRefresh((r) => r + 1)}
         />
       )}
     </div>

@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { body, query } from "express-validator";
+import { body, param, query } from "express-validator";
 import { rateLimit } from "express-rate-limit";
 import { protect } from "../../middlewares/authMiddleware.js";
 import { requireSeller } from "../../middlewares/sellerMiddleware.js";
@@ -14,6 +14,10 @@ import { getSearchSuggestions } from "../../services/ai/suggestions.js";
 import { getRecommendations } from "../../services/ai/recommendations.js";
 import { naturalSearch } from "../../services/ai/naturalSearch.js";
 import { shoppingAssistantChat } from "../../services/ai/shoppingChat.js";
+import { summarizeProductReviews } from "../../services/ai/reviewSummary.js";
+import { visualSearchByImage } from "../../services/ai/visualSearch.js";
+import { createProductFromBot } from "../../services/ai/sellerProductBot.js";
+import { uploadSingleImage, imageUploadErrors } from "../../middlewares/imageUpload.js";
 import UserEvent from "../../models/UserEvent.js";
 import Product from "../../models/Product.js";
 
@@ -418,6 +422,98 @@ router.post(
         searchMode: result.searchMode,
         parsedQuery: result.parsedQuery,
       },
+    });
+  }
+);
+
+// ---------------------------------------------------------------------------
+// GET /api/ai/review-summary/:productId
+// Summarizes approved customer reviews into overview + pros + cons.
+// ---------------------------------------------------------------------------
+router.get(
+  "/review-summary/:productId",
+  aiLimiter(60 * 1000, 40, "Too many review summary requests. Try again later."),
+  [param("productId").isMongoId().withMessage("productId must be a valid ObjectId")],
+  validate,
+  async (req, res) => {
+    const result = await summarizeProductReviews({ productId: req.params.productId });
+    res.json({ success: true, data: result });
+  }
+);
+
+// ---------------------------------------------------------------------------
+// POST /api/ai/visual-search
+// Accepts a multipart image upload ("image"), identifies the product via
+// Gemini vision, and runs RAG semantic search against the catalog.
+// ---------------------------------------------------------------------------
+router.post(
+  "/visual-search",
+  aiLimiter(60 * 1000, 15, "Too many visual search requests. Try again later."),
+  uploadSingleImage,
+  imageUploadErrors,
+  requireAI,
+  async (req, res) => {
+    if (!req.file) {
+      return res.status(400).json({
+        success: false,
+        message: "Please upload an image file (JPG, PNG, or WEBP)",
+      });
+    }
+
+    const result = await visualSearchByImage({
+      imageBuffer: req.file.buffer,
+      mimeType: req.file.mimetype,
+      category: req.body?.category || undefined,
+      page: req.query?.page || 1,
+      limit: req.query?.limit || 12,
+    });
+
+    res.json({
+      success: true,
+      data: result.products,
+      pagination: result.pagination,
+      searchMode: result.searchMode,
+      rag: result.rag ?? null,
+      detected: result.detected,
+    });
+  }
+);
+
+// ---------------------------------------------------------------------------
+// POST /api/ai/seller/product-bot
+// Conversational seller bot to create and publish a product directly from chat.
+// ---------------------------------------------------------------------------
+router.post(
+  "/seller/product-bot",
+  aiLimiter(60 * 1000, 25, "Too many AI product bot requests. Try again later."),
+  protect,
+  requireSeller,
+  [
+    body("message")
+      .trim()
+      .notEmpty()
+      .withMessage("Message is required")
+      .isLength({ max: 1500 })
+      .withMessage("Message must be at most 1500 characters"),
+    body("history").optional().isArray({ max: 12 }).withMessage("history must be an array of max 12 items"),
+    body("history.*.role").isIn(["user", "assistant"]).withMessage("history role must be 'user' or 'assistant'"),
+    body("history.*.content").isString().isLength({ max: 1500 }).withMessage("history content too long"),
+    body("images").optional().isArray({ max: 5 }).withMessage("images must be an array of max 5 items"),
+  ],
+  validate,
+  requireAI,
+  async (req, res) => {
+    const { message, history = [], images = [] } = req.body;
+    const result = await createProductFromBot({
+      sellerId: req.seller._id,
+      message,
+      history,
+      images,
+    });
+
+    res.status(result.created ? 201 : 200).json({
+      success: true,
+      data: result,
     });
   }
 );
