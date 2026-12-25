@@ -12,7 +12,7 @@ function setupDns() {
       (currentServers.length === 1 && currentServers[0].startsWith('127.'))
 
     if (isLoopbackOnly) {
-      dns.setServers(['1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4'])
+      dns.setServers(['8.8.8.8', '1.1.1.1', '8.8.4.4', '1.0.0.1'])
     }
   } catch {
     // If setServers fails in restrictive environments, continue gracefully
@@ -109,8 +109,7 @@ export async function connectDB(options = {}) {
       // If previous attempt had DNS issues, force fallback public DNS
       if (attempt > 1) {
         try {
-          // 1.1.1.1 first: some networks block or refuse 8.8.8.8.
-          dns.setServers(['1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4'])
+          dns.setServers(['8.8.8.8', '1.1.1.1', '8.8.4.4', '1.0.0.1'])
         } catch {}
       }
 

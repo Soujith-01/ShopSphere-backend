@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Heart, ChevronLeft, ChevronRight, ShoppingBag } from 'lucide-react'
-import { addToCart, recordAIEvent } from '../../api.js'
+import { addToCart } from '../../api.js'
 import { formatINR, productImageUrl, getDiscountLabel } from '../../format.js'
 import { useToast } from '../../toast.js'
 import Spinner from '../Spinner.jsx'
@@ -108,9 +108,6 @@ export default function ProductCard({ product, token, isWishlisted, onToggleWish
     setAdding(true)
     try {
       await addToCart(token, { productId: product._id, quantity: 1 })
-      if (token) {
-        recordAIEvent(token, { productId: product._id, eventType: 'ADD_TO_CART' }).catch(() => {})
-      }
       toast.success('Added to cart ✓')
       onCartChanged?.()
     } catch (err) {
@@ -242,11 +239,6 @@ export default function ProductCard({ product, token, isWishlisted, onToggleWish
       <div className="product-body">
         <h3>{product.name}</h3>
         {product.store?.name && <p className="product-store">{product.store.name}</p>}
-        {product.ragReason && (
-          <p className="rag-reason-badge" title={product.ragReason}>
-            ✨ {product.ragReason}
-          </p>
-        )}
 
         <div className="product-meta">
           <span className="product-price">{formatINR(product.price)}</span>

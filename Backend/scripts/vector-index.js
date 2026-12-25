@@ -4,7 +4,8 @@
  * semantic search on Product.aiEmbedding.
  *
  * The `dimensions` value MUST match GEMINI_EMBEDDING_DIMENSIONS in .env:
- *   - gemini-embedding-001 → 768   (default; 1536 and 3072 also supported)
+ *   - text-embedding-004  → 768   (default)
+ *   - gemini-embedding-001 → 3072
  *
  * How to create it (manual, one-time):
  *   1. Atlas → your cluster → "Atlas Search" → "Create Search Index"
@@ -14,7 +15,9 @@
 import { config } from "dotenv";
 config();
 
-const dimensions = Number(process.env.GEMINI_EMBEDDING_DIMENSIONS) || 768;
+const dimensions =
+  Number(process.env.GEMINI_EMBEDDING_DIMENSIONS) ||
+  (process.env.GEMINI_EMBEDDING_MODEL?.includes("gemini-embedding-001") ? 3072 : 768);
 
 const indexName = process.env.ATLAS_VECTOR_INDEX_NAME || "product_embedding_index";
 
@@ -34,6 +37,6 @@ const definition = {
 console.log(`\nAtlas Vector Search index: "${indexName}"  (dimensions: ${dimensions})\n`);
 console.log(JSON.stringify(definition, null, 2));
 console.log(`
-Embedding model : ${process.env.GEMINI_EMBEDDING_MODEL || "gemini-embedding-001 (default)"}
+Embedding model : ${process.env.GEMINI_EMBEDDING_MODEL || "text-embedding-004 (default)"}
 IMPORTANT: dimensions must match GEMINI_EMBEDDING_DIMENSIONS in .env exactly.
 `);

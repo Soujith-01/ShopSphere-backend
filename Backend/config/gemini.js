@@ -20,13 +20,12 @@ let cachedClient = null;
 export const getGeminiConfig = () => ({
   apiKey: process.env.GEMINI_API_KEY?.trim() || "",
   textModel: process.env.GEMINI_TEXT_MODEL?.trim() || "gemini-3.6-flash",
-  // text-embedding-004 is retired by Google; gemini-embedding-001 is the stable replacement.
-  embeddingModel: process.env.GEMINI_EMBEDDING_MODEL?.trim() || "gemini-embedding-001",
+  embeddingModel: process.env.GEMINI_EMBEDDING_MODEL?.trim() || "text-embedding-004",
   // Pin the output dimension so the Atlas vector index dimension is exact.
-  // gemini-embedding-001 supports 768, 1536 or 3072; the default here is 768.
+  // text-embedding-004 outputs 768 dims by default, gemini-embedding-001 outputs 3072.
   embeddingDimensions: process.env.GEMINI_EMBEDDING_DIMENSIONS
     ? Number(process.env.GEMINI_EMBEDDING_DIMENSIONS)
-    : 768,
+    : undefined,
   textTimeoutMs: Number(process.env.GEMINI_TEXT_TIMEOUT_MS) || 20000,
   embeddingTimeoutMs: Number(process.env.GEMINI_EMBEDDING_TIMEOUT_MS) || 15000,
 });

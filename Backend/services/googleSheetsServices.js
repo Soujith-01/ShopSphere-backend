@@ -4,7 +4,6 @@ import path from "path";
 import { fileURLToPath } from "url";
 import mongoose from "mongoose";
 import Category from "../models/Category.js";
-import GoogleOAuthToken from "../models/GoogleOAuthToken.js";
 import { generateSlug } from "../utils/helpers.js";
 import { CATEGORY_HEADERS, ORDER_HEADERS, SHEET_TABS } from "./sheetTabs.js";
 
@@ -37,14 +36,6 @@ const SCOPES = [
 // ---------------------------------------------------------------------------
 
 const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
-const RETRYABLE_NETWORK_CODES = new Set([
-  "ECONNRESET",
-  "ETIMEDOUT",
-  "ENOTFOUND",
-  "EAI_AGAIN",
-  "ECONNREFUSED",
-  "EPIPE",
-]);
 
 // Retries performed since the current sync cycle started (reported in its log).
 let retryCount = 0;
@@ -67,29 +58,14 @@ function errorStatusOf(error) {
   return Number.isInteger(status) ? status : null;
 }
 
-function isRetryableNetworkError(error) {
-  const code = String(error?.code || error?.cause?.code || "").toUpperCase();
-  return RETRYABLE_NETWORK_CODES.has(code);
-}
-
-// Classify OAuth/Sheets errors clearly without leaking secrets or tokens.
+// A revoked or expired refresh token needs a human, not another attempt. The
+// message keeps "invalid_grant" because syncAllStoreSheets prints the re-auth
+// URL for exactly that string.
 function toSheetsError(error) {
-  if (
-    error?.code === "GOOGLE_REAUTH_REQUIRED" ||
-    error?.code === "GOOGLE_INVALID_CREDENTIALS" ||
-    error?.code === "GOOGLE_INSUFFICIENT_PERMISSIONS"
-  ) {
-    return error;
-  }
+  if (error?.code === "GOOGLE_REAUTH_REQUIRED") return error;
 
-  const message = String(errorMessageOf(error));
-  const rawError = String(error?.response?.data?.error || "").toLowerCase();
-
-  if (
-    message.includes("invalid_grant") ||
-    message.includes("No refresh token") ||
-    rawError === "invalid_grant"
-  ) {
+  const message = errorMessageOf(error);
+  if (String(message).includes("invalid_grant")) {
     const wrapped = new Error(
       `Google OAuth token is no longer valid (invalid_grant) — re-authorise at /api/google/auth. ${message}`
     );
@@ -98,35 +74,13 @@ function toSheetsError(error) {
     return wrapped;
   }
 
-  if (message.includes("invalid_client") || message.includes("unauthorized_client")) {
-    const wrapped = new Error(
-      "Google OAuth client credentials are invalid (check GOOGLE_CREDENTIALS_JSON / client_id / client_secret)."
-    );
-    wrapped.code = "GOOGLE_INVALID_CREDENTIALS";
-    wrapped.cause = error;
-    return wrapped;
-  }
-
-  if (
-    errorStatusOf(error) === 403 &&
-    (message.includes("insufficientPermissions") ||
-      message.includes("ACCESS_TOKEN_SCOPE_INSUFFICIENT") ||
-      message.includes("insufficient authentication scopes"))
-  ) {
-    const wrapped = new Error(
-      "Google OAuth token lacks required Google Sheets permissions — re-authorise at /api/google/auth."
-    );
-    wrapped.code = "GOOGLE_INSUFFICIENT_PERMISSIONS";
-    wrapped.cause = error;
-    return wrapped;
-  }
-
   return error;
 }
 
 /**
- * Run one Google API call, retrying transient HTTP (429/5xx) and network
- * failures with exponential backoff and jitter.
+ * Run one Google API call, retrying transient failures with exponential backoff
+ * and jitter. 429, 500, 502, 503 and 504 are retried; anything else — and the
+ * final attempt — is rethrown immediately.
  *
  * @param {() => Promise<any>} fn the API call
  * @param {number} [tries=4] maximum attempts, including the first one
@@ -141,20 +95,16 @@ export async function withRetry(fn, tries = 4) {
     } catch (error) {
       lastError = error;
       const status = errorStatusOf(error);
-      const retryable =
-        (status !== null && RETRYABLE_STATUSES.has(status)) ||
-        isRetryableNetworkError(error);
 
-      if (!retryable || attempt === attempts) {
+      if (status === null || !RETRYABLE_STATUSES.has(status) || attempt === attempts) {
         throw toSheetsError(error);
       }
 
       retryCount += 1;
       // 300 ms, 600 ms, 1200 ms … with ±25 % jitter so parallel stores spread out.
       const delay = Math.round(300 * 2 ** (attempt - 1) * (0.75 + Math.random() * 0.5));
-      const reason = status !== null ? status : error?.code || "network error";
       console.warn(
-        `⚠️ [Google Sheets] Google answered ${reason} — retrying in ${delay} ms (attempt ${attempt + 1}/${attempts})`
+        `⚠️ [Google Sheets] Google answered ${status} — retrying in ${delay} ms (attempt ${attempt + 1}/${attempts})`
       );
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
@@ -174,13 +124,13 @@ export async function withRetry(fn, tries = 4) {
 
 const PRODUCTS_CACHE_TTL_MS = 30 * 1000;
 const ORDERS_TAB_TTL_MS = 10 * 60 * 1000;
-const TOKEN_REFRESH_BUFFER_MS = 2 * 60 * 1000; // refresh 2 min before expiry
-const DEFAULT_ACCOUNT_KEY = "default";
 
 let cachedClient = null;
 let cachedCredentials = null;
+// Refreshed tokens kept in memory when GOOGLE_TOKEN_JSON is used (hosting with
+// an ephemeral filesystem, where the file would not survive a restart).
 let inMemoryTokens = null;
-let refreshInFlight = null; // mutex so concurrent syncs share one refresh call
+let envTokenWarningShown = false;
 
 const productsCache = new Map(); // spreadsheetId -> { at, rows }
 const ordersTabVerified = new Map(); // spreadsheetId -> timestamp
@@ -189,40 +139,6 @@ const ordersTabVerified = new Map(); // spreadsheetId -> timestamp
 // this so the scheduler never imports a row it has already read.
 export function invalidateProductsCache(spreadsheetId) {
   if (spreadsheetId) productsCache.delete(spreadsheetId);
-}
-
-/**
- * Merge incoming OAuth tokens into existing ones without ever overwriting a
- * valid refresh_token with undefined, null, or an empty string.
- */
-export function mergeOAuthTokens(existing = {}, incoming = {}) {
-  const prev = existing && typeof existing === "object" ? existing : {};
-  const next = incoming && typeof incoming === "object" ? incoming : {};
-  const merged = { ...prev, ...next };
-
-  const incomingRefresh =
-    typeof next.refresh_token === "string" ? next.refresh_token.trim() : "";
-  const existingRefresh =
-    typeof prev.refresh_token === "string" ? prev.refresh_token.trim() : "";
-
-  if (incomingRefresh) {
-    merged.refresh_token = incomingRefresh;
-  } else if (existingRefresh) {
-    merged.refresh_token = existingRefresh;
-  } else {
-    delete merged.refresh_token;
-  }
-
-  return merged;
-}
-
-/**
- * Returns true if the access token is missing or within `bufferMs` of expiry.
- */
-export function isTokenExpiringSoon(tokens, bufferMs = TOKEN_REFRESH_BUFFER_MS) {
-  if (!tokens || !tokens.access_token) return true;
-  if (!tokens.expiry_date) return false;
-  return Number(tokens.expiry_date) - Date.now() <= bufferMs;
 }
 
 function getCredentialsData() {
@@ -243,7 +159,10 @@ function getCredentialsData() {
   throw new Error(`Google credentials not found. Set GOOGLE_CREDENTIALS_PATH or GOOGLE_CREDENTIALS_JSON (checked ${CREDENTIALS_PATH}).`);
 }
 
-function readEnvOrFileToken() {
+function getTokenData() {
+  // A token refreshed at runtime beats whatever is on disk or in the env var.
+  if (inMemoryTokens) return inMemoryTokens;
+
   if (process.env.GOOGLE_TOKEN_JSON) {
     try {
       return typeof process.env.GOOGLE_TOKEN_JSON === "string"
@@ -255,121 +174,10 @@ function readEnvOrFileToken() {
   }
 
   if (fs.existsSync(TOKEN_PATH)) {
-    try {
-      return JSON.parse(fs.readFileSync(TOKEN_PATH, "utf8"));
-    } catch (err) {
-      console.warn("⚠️ [Google Sheets] Could not read token file:", err.message);
-    }
+    return JSON.parse(fs.readFileSync(TOKEN_PATH, "utf8"));
   }
 
   return null;
-}
-
-function dbReady() {
-  return mongoose.connection.readyState === 1;
-}
-
-function docToTokenShape(doc) {
-  if (!doc) return null;
-  const out = {};
-  if (doc.accessToken) out.access_token = doc.accessToken;
-  if (doc.refreshToken) out.refresh_token = doc.refreshToken;
-  if (doc.scope) out.scope = doc.scope;
-  if (doc.tokenType) out.token_type = doc.tokenType;
-  if (doc.expiryDate) out.expiry_date = doc.expiryDate;
-  return Object.keys(out).length > 0 ? out : null;
-}
-
-async function loadStoredToken(accountKey = DEFAULT_ACCOUNT_KEY) {
-  // 1. In-memory cache (already loaded/refreshed in this process)
-  if (inMemoryTokens) return inMemoryTokens;
-
-  // 2. Persistent MongoDB storage (survives Render restarts & redeploys)
-  if (dbReady()) {
-    try {
-      const doc = await GoogleOAuthToken.findOne({ accountKey }).lean();
-      if (doc) {
-        if (doc.status === "reauth_required" && !doc.refreshToken) {
-          const err = new Error(doc.lastError || "Google OAuth re-authentication required.");
-          err.code = "GOOGLE_REAUTH_REQUIRED";
-          throw err;
-        }
-        const fromDb = docToTokenShape(doc);
-        if (fromDb) {
-          inMemoryTokens = fromDb;
-          return fromDb;
-        }
-      }
-    } catch (err) {
-      if (err?.code === "GOOGLE_REAUTH_REQUIRED") throw err;
-      console.warn("[Google Sheets] Failed to read OAuth token from MongoDB:", err.message);
-    }
-  }
-
-  // 3. Fallback to GOOGLE_TOKEN_JSON or local file, and migrate to MongoDB
-  const fallback = readEnvOrFileToken();
-  if (fallback) {
-    inMemoryTokens = fallback;
-    if (dbReady()) {
-      await persistTokensToStore(fallback, { status: "connected", lastError: "" });
-    }
-  }
-  return fallback;
-}
-
-async function persistTokensToStore(
-  tokens,
-  { status = "connected", lastError = "", lastRefreshedAt = null, accountKey = DEFAULT_ACCOUNT_KEY } = {}
-) {
-  const merged = mergeOAuthTokens(inMemoryTokens || cachedCredentials || {}, tokens);
-  inMemoryTokens = merged;
-  cachedCredentials = merged;
-
-  if (dbReady()) {
-    try {
-      const update = {
-        accessToken: merged.access_token || "",
-        scope: merged.scope || "",
-        tokenType: merged.token_type || "Bearer",
-        expiryDate: merged.expiry_date ?? null,
-        status,
-        lastError,
-      };
-      if (merged.refresh_token) {
-        update.refreshToken = merged.refresh_token;
-      }
-      if (lastRefreshedAt) {
-        update.lastRefreshedAt = lastRefreshedAt;
-      }
-      await GoogleOAuthToken.findOneAndUpdate(
-        { accountKey },
-        { $set: update },
-        { upsert: true, new: true }
-      );
-    } catch (err) {
-      console.warn("[Google Sheets] Failed to persist OAuth token to MongoDB:", err.message);
-    }
-  }
-
-  // Best-effort file write for local dev (never throws on ephemeral disks)
-  if (!process.env.GOOGLE_TOKEN_JSON) {
-    writeTokenFile(merged);
-  }
-
-  return merged;
-}
-
-async function markAuthStatusInDb(status, lastError = "", accountKey = DEFAULT_ACCOUNT_KEY) {
-  if (!dbReady()) return;
-  try {
-    await GoogleOAuthToken.findOneAndUpdate(
-      { accountKey },
-      { $set: { status, lastError } },
-      { upsert: true }
-    );
-  } catch (err) {
-    console.warn("[Google Sheets] Failed to update OAuth status in MongoDB:", err.message);
-  }
 }
 
 function getOAuth2Client(customRedirectUri = null) {
@@ -392,29 +200,14 @@ function getOAuth2Client(customRedirectUri = null) {
   );
 }
 
-export async function getAuthorizationUrl(customRedirectUri = null, { forceConsent = false } = {}) {
+export function getAuthorizationUrl(customRedirectUri = null) {
   const oauth2Client = getOAuth2Client(customRedirectUri);
 
-  let needsConsent = forceConsent;
-  if (!needsConsent) {
-    try {
-      const existing = await loadStoredToken();
-      if (!existing?.refresh_token) needsConsent = true;
-    } catch {
-      needsConsent = true;
-    }
-  }
-
-  const params = {
+  return oauth2Client.generateAuthUrl({
     access_type: "offline",
-    include_granted_scopes: true,
     scope: SCOPES,
-  };
-  if (needsConsent) {
-    params.prompt = "consent";
-  }
-
-  return oauth2Client.generateAuthUrl(params);
+    prompt: "consent"
+  });
 }
 
 export async function saveToken(code, customRedirectUri = null) {
@@ -422,29 +215,34 @@ export async function saveToken(code, customRedirectUri = null) {
 
   const { tokens } = await withRetry(() => oauth2Client.getToken(code));
 
-  // Preserve an existing refresh_token if Google omitted one on re-auth
-  let existing = null;
-  try {
-    existing = await loadStoredToken();
-  } catch {
-    existing = null;
+  oauth2Client.setCredentials(tokens);
+
+  // A new grant replaces whatever the cached client was holding, so the next
+  // call rebuilds the client from these tokens.
+  inMemoryTokens = tokens;
+  resetAuthClientCache();
+
+  if (process.env.GOOGLE_TOKEN_JSON) {
+    warnEnvTokenOnce();
+  } else {
+    writeTokenFile(tokens);
   }
 
-  const merged = mergeOAuthTokens(existing || {}, tokens);
-  oauth2Client.setCredentials(merged);
+  return tokens;
+}
 
-  resetAuthClientCache();
-  await persistTokensToStore(merged, {
-    status: "connected",
-    lastError: "",
-    lastRefreshedAt: new Date(),
-  });
-
-  return merged;
+// Remind the operator exactly once per process that a refreshed token in an
+// env-var deployment only lives in memory. The token itself is never logged.
+function warnEnvTokenOnce() {
+  if (envTokenWarningShown) return;
+  envTokenWarningShown = true;
+  console.warn(
+    "[Google Sheets] GOOGLE_TOKEN_JSON is set, so a refreshed token now lives only in this process. Copy the latest token JSON into the GOOGLE_TOKEN_JSON environment variable so it survives a restart."
+  );
 }
 
 // Writing must never throw: on a read-only or ephemeral filesystem the token
-// simply stays in memory / MongoDB.
+// simply stays in memory for the life of the process.
 function writeTokenFile(tokens) {
   try {
     const tokenDir = path.dirname(TOKEN_PATH);
@@ -452,133 +250,58 @@ function writeTokenFile(tokens) {
     fs.accessSync(tokenDir, fs.constants.W_OK);
     fs.writeFileSync(TOKEN_PATH, JSON.stringify(tokens, null, 2));
     return true;
-  } catch {
+  } catch (err) {
+    console.warn(
+      "[Google Sheets] Could not persist the refreshed token (filesystem is not writable); keeping it in memory:",
+      err.message
+    );
     return false;
   }
 }
 
-// Google hands out a new access token when the current one expires.
-// Never overwrite an existing refresh_token with undefined/null.
+// Google hands out a new access token when the current one expires. Keep the
+// merged credentials in memory, then persist them where the deployment can.
 function persistRefreshedTokens(client, tokens) {
-  const merged = mergeOAuthTokens(client.credentials, tokens);
-  client.credentials = merged;
-  persistTokensToStore(merged, {
-    status: "connected",
-    lastError: "",
-    lastRefreshedAt: new Date(),
-  }).catch(() => {});
+  const merged = { ...client.credentials, ...tokens };
+  inMemoryTokens = merged;
+  cachedCredentials = merged;
+
+  if (process.env.GOOGLE_TOKEN_JSON) {
+    warnEnvTokenOnce();
+    return;
+  }
+
+  writeTokenFile(merged);
 }
 
-// Drop the cached client so the next call re-reads the stored token.
+// Drop the cached client so the next call re-reads the stored token. Used after
+// saveToken() installs a new grant.
 export function resetAuthClientCache() {
   cachedClient = null;
   cachedCredentials = null;
-  inMemoryTokens = null;
-  refreshInFlight = null;
-}
-
-/**
- * Refresh the OAuth access token under a single-flight lock so concurrent
- * multi-store syncs never issue duplicate refresh requests.
- */
-export async function refreshAccessTokenWithLock(oauth2Client, deps = {}) {
-  if (refreshInFlight) return refreshInFlight;
-
-  const persistFn = deps.persistFn || persistTokensToStore;
-  const markStatusFn = deps.markStatusFn || markAuthStatusInDb;
-
-  refreshInFlight = (async () => {
-    const current = oauth2Client.credentials || {};
-    if (!current.refresh_token) {
-      const err = new Error(
-        "Google OAuth refresh token is missing — re-authorise at /api/google/auth."
-      );
-      err.code = "GOOGLE_REAUTH_REQUIRED";
-      await markStatusFn("reauth_required", err.message);
-      throw err;
-    }
-
-    try {
-      const response = await withRetry(() => oauth2Client.refreshAccessToken(), 3);
-      const refreshed = response?.credentials || {};
-      const merged = mergeOAuthTokens(current, refreshed);
-      oauth2Client.setCredentials(merged);
-      await persistFn(merged, {
-        status: "connected",
-        lastError: "",
-        lastRefreshedAt: new Date(),
-      });
-      return merged;
-    } catch (err) {
-      const classified = toSheetsError(err);
-      if (classified.code === "GOOGLE_REAUTH_REQUIRED") {
-        await markStatusFn("reauth_required", classified.message);
-      } else if (classified.code === "GOOGLE_INVALID_CREDENTIALS") {
-        await markStatusFn("error", classified.message);
-      }
-      throw classified;
-    }
-  })().finally(() => {
-    refreshInFlight = null;
-  });
-
-  return refreshInFlight;
-}
-
-/**
- * Return safe Google Sheets OAuth connection status (never exposes secrets/tokens).
- */
-export async function getSheetsAuthStatus(accountKey = DEFAULT_ACCOUNT_KEY) {
-  if (dbReady()) {
-    const doc = await GoogleOAuthToken.findOne({ accountKey }).lean();
-    if (doc) {
-      return {
-        connected: doc.status === "connected" && Boolean(doc.refreshToken || doc.accessToken),
-        status: doc.status,
-        hasRefreshToken: Boolean(doc.refreshToken),
-        expiryDate: doc.expiryDate || null,
-        lastRefreshedAt: doc.lastRefreshedAt || null,
-        lastError: doc.lastError || "",
-      };
-    }
-  }
-
-  const fallback = inMemoryTokens || readEnvOrFileToken();
-  return {
-    connected: Boolean(fallback?.refresh_token || fallback?.access_token),
-    status: fallback ? "connected" : "reauth_required",
-    hasRefreshToken: Boolean(fallback?.refresh_token),
-    expiryDate: fallback?.expiry_date || null,
-    lastRefreshedAt: null,
-    lastError: fallback ? "" : "Google OAuth authorization required.",
-  };
 }
 
 async function getAuthenticatedClient() {
-  if (!cachedClient || !cachedCredentials) {
-    const oauth2Client = getOAuth2Client();
-    const token = await loadStoredToken();
-    if (!token) {
-      const error = new Error("Google OAuth authorization required.");
-      error.code = "GOOGLE_REAUTH_REQUIRED";
-      throw error;
-    }
+  if (cachedClient && cachedCredentials) return cachedClient;
 
-    oauth2Client.setCredentials(token);
-    cachedCredentials = token;
+  const oauth2Client = getOAuth2Client();
 
-    // Attached once per client: auto-refreshed tokens are merged safely and persisted.
-    oauth2Client.on("tokens", (tokens) => persistRefreshedTokens(oauth2Client, tokens));
-
-    cachedClient = oauth2Client;
+  const token = getTokenData();
+  if (!token) {
+    const error = new Error("Google OAuth authorization required.");
+    error.code = "GOOGLE_REAUTH_REQUIRED";
+    throw error;
   }
 
-  // Proactively refresh if access_token is missing or expiring soon (single-flight locked).
-  if (isTokenExpiringSoon(cachedClient.credentials)) {
-    await refreshAccessTokenWithLock(cachedClient);
-  }
+  oauth2Client.setCredentials(token);
+  cachedCredentials = token;
 
-  return cachedClient;
+  // Attached once per client (not once per call): auto-refreshed access tokens
+  // are kept in memory and persisted as Google hands them out.
+  oauth2Client.on("tokens", (tokens) => persistRefreshedTokens(oauth2Client, tokens));
+
+  cachedClient = oauth2Client;
+  return oauth2Client;
 }
 
 // ---------------------------------------------------------------------------

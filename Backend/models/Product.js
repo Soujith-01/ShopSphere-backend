@@ -34,9 +34,6 @@ const productSchema = new mongoose.Schema(
     aiDescription: { type: String, default: "" },
     aiSellingPoints: [{ type: String }],
     aiEmbedding: [{ type: Number }], // For semantic search
-    // SHA-256 of the text that produced aiEmbedding. Lets the backfill script
-    // skip products whose searchable text did not change.
-    aiEmbeddingHash: { type: String, default: "" },
 
     // Pricing & Inventory
     price: { type: Number, required: true, min: 0 },

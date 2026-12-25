@@ -9,11 +9,9 @@ import { generateProductDescription } from "../../services/ai/description.js";
 import { generateDescriptionChat } from "../../services/ai/chat.js";
 import { fetchImageAsBase64 } from "../../services/ai/image.js";
 import { searchProducts } from "../../services/ai/search.js";
-import { ragSearchProducts } from "../../services/ai/ragSearch.js";
 import { getSearchSuggestions } from "../../services/ai/suggestions.js";
 import { getRecommendations } from "../../services/ai/recommendations.js";
 import { naturalSearch } from "../../services/ai/naturalSearch.js";
-import { shoppingAssistantChat } from "../../services/ai/shoppingChat.js";
 import UserEvent from "../../models/UserEvent.js";
 import Product from "../../models/Product.js";
 
@@ -203,7 +201,6 @@ router.get(
     query("rating").optional().isFloat({ min: 0, max: 5 }).withMessage("rating must be between 0 and 5"),
     query("availability").optional().isIn(["in_stock", "any"]).withMessage("availability must be 'in_stock' or 'any'"),
     query("mode").optional().isIn(["auto", "vector", "keyword"]).withMessage("mode must be 'auto', 'vector' or 'keyword'"),
-    query("rag").optional().isBoolean().withMessage("rag must be a boolean"),
     query("page").optional().isInt({ min: 1 }).withMessage("page must be an integer >= 1"),
     query("limit").optional().isInt({ min: 1, max: 100 }).withMessage("limit must be an integer 1-100"),
   ],
@@ -221,30 +218,23 @@ router.get(
       rating,
       availability,
       mode = "auto",
-      rag = false,
       page = 1,
       limit = 20,
     } = req.query;
 
-    const useRag = rag === true || rag === "true";
-    const searchArgs = {
+    const result = await searchProducts({
       query: q,
       filters: { category, subCategory, seller, store, brand, minPrice, maxPrice, rating, availability },
       page,
       limit,
       mode,
-    };
-
-    const result = useRag
-      ? await ragSearchProducts(searchArgs)
-      : await searchProducts(searchArgs);
+    });
 
     res.json({
       success: true,
       data: result.products,
       pagination: result.pagination,
       searchMode: result.searchMode,
-      ...(useRag ? { rag: result.rag ?? null } : {}),
     });
   }
 );
@@ -375,49 +365,6 @@ router.post(
       pagination: result.pagination,
       searchMode: result.searchMode,
       parsedQuery: result.parsedQuery,
-    });
-  }
-);
-
-// ---------------------------------------------------------------------------
-// POST /api/ai/shopping-chat
-// Multi-turn RAG shopping assistant: parses intent, retrieves real products,
-// and replies with grounded recommendations + clickable product cards.
-// ---------------------------------------------------------------------------
-router.post(
-  "/shopping-chat",
-  aiLimiter(60 * 1000, 30, "Too many shopping assistant requests. Try again later."),
-  [
-    body("message")
-      .trim()
-      .notEmpty()
-      .withMessage("message is required")
-      .isLength({ max: 500 })
-      .withMessage("Message must be at most 500 characters"),
-    body("history").optional().isArray({ max: 12 }).withMessage("history must be an array of max 12 items"),
-    body("history.*.role").isIn(["user", "assistant"]).withMessage("history role must be 'user' or 'assistant'"),
-    body("history.*.content").isString().isLength({ max: 1000 }).withMessage("history content must be at most 1000 chars"),
-    body("category").optional().isMongoId().withMessage("category must be a valid ObjectId"),
-    body("minPrice").optional().isFloat({ min: 0 }).withMessage("minPrice must be >= 0"),
-    body("maxPrice").optional().isFloat({ min: 0 }).withMessage("maxPrice must be >= 0"),
-  ],
-  validate,
-  async (req, res) => {
-    const { message, history = [], category, minPrice, maxPrice } = req.body;
-    const result = await shoppingAssistantChat({
-      message,
-      history,
-      filters: { category, minPrice, maxPrice },
-    });
-
-    res.json({
-      success: true,
-      data: {
-        reply: result.reply,
-        products: result.products,
-        searchMode: result.searchMode,
-        parsedQuery: result.parsedQuery,
-      },
     });
   }
 );

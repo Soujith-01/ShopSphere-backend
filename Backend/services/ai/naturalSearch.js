@@ -79,8 +79,7 @@ export async function parseNaturalQuery({ query, deps = {} }) {
         "Query: " + trimmed,
         "",
         "Return ONLY the JSON object with extracted filters. Use null for unspecified fields.",
-        "For keywords, extract ONLY the core product noun(s) — ignore filler words like 'I need', 'show me', 'find', 'budget friendly', 'cheap', 'best'.",
-        "If someone says 'budget friendly', 'cheap', 'affordable', or 'low price', set sort: 'price_asc' (and do NOT put 'budget' or 'friendly' in keywords).",
+        "For keywords, extract the core product name — ignore filler words like 'I need', 'show me', 'find'.",
         "If someone says 'under 3000', that means maxPrice: 3000.",
         "If someone says 'above 500', that means minPrice: 500.",
         "If someone says 'good for gaming', set purpose: 'gaming'.",
@@ -135,17 +134,11 @@ export function simpleParseQuery(query) {
     }
   }
 
-  // Detect budget / cheapest intent
-  if (/\b(budget|cheap|cheapest|affordable|inexpensive|low price)\b/i.test(query)) {
-    result.sort = "price_asc";
-  }
-
   // Clean up keywords: remove price mentions and filler words
   let keywords = query
     .replace(/(?:under|below|less than|upto|up to|above|over|more than|from|starting)\s*(?:₹?\s*)?\d[\d,]*/gi, "")
     .replace(/(?:₹|Rs\.?|INR)\s*\d[\d,]*/gi, "")
     .replace(/\b(I need|show me|find|search for|looking for|want|buy|get me|please)\b/gi, "")
-    .replace(/\b(budget[- ]friendly|budget|cheap|cheapest|affordable|inexpensive|best|good|top)\b/gi, "")
     .replace(/\b(with|for|that has|having|which has)\b/gi, " ")
     .replace(/\s+/g, " ")
     .trim();
