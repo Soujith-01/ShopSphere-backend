@@ -309,9 +309,17 @@ export const generateDescriptionAI = (token, body) =>
 export const chatDescriptionAI = (token, body) =>
   request('/ai/product-description/chat', { method: 'POST', body, token })
 
-// ─── AI: search autocomplete (Gemini-backed) ────────────────────────
+// ─── AI: search autocomplete & RAG semantic search (Gemini-backed) ───
 export const getSearchSuggestions = (q, limit = 6) =>
   request(`/ai/search-suggestions${buildQuery({ q, limit })}`)
+export const semanticSearchProducts = (params = {}) =>
+  request(`/ai/search${buildQuery(params)}`)
+export const chatShoppingAssistant = (body) =>
+  request('/ai/shopping-chat', { method: 'POST', body })
+export const getRecommendations = (token, params = {}) =>
+  request(`/ai/recommendations${buildQuery(params)}`, { token })
+export const recordAIEvent = (token, body) =>
+  request('/ai/events', { method: 'POST', body, token })
 
 // ─── Customer: reviews (protected) ────────────────────────────────
 export const getMyReview = (token, productId) =>
